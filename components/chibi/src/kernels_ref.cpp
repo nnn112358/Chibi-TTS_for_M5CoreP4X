@@ -37,6 +37,14 @@ void gemm_s8_16_mf_c(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16
     }
 }
 
+void gemm_s8_16_blk_mf_c(const int8_t *x_q_base, const int8_t *w_base, int k_chunks16, int n_blocks, int n_frames, int32_t *acc_out) {
+    const size_t k_bytes = (size_t)k_chunks16 * 16;
+    const size_t out_row = (size_t)n_blocks * 16;
+    for (int f = 0; f < n_frames; f++) {
+        gemv_s8_16_multi_c(x_q_base + (size_t)f * k_bytes, w_base, k_chunks16, n_blocks, acc_out + (size_t)f * out_row);
+    }
+}
+
 void gemm_q4_grp_mf_c(const int8_t *x_q_base, const uint8_t *w_q4_grp, int x_stride, int g_chunks16, int n_frames, int32_t *acc_out) {
     const int G = g_chunks16 * 16;
     const int half_g = G / 2;
@@ -54,6 +62,10 @@ void gemm_q4_grp_mf_c(const int8_t *x_q_base, const uint8_t *w_q4_grp, int x_str
         }
         std::memcpy(acc_out + (size_t)f * 16, acc, sizeof(acc));
     }
+}
+
+void gemm_q4_row_mf_c(const int8_t *x_q_base, const uint8_t *w_q4_blk, int x_stride, int k_chunks16, int n_frames, int32_t *acc_out, int8_t * /*w_s8_scratch*/) {
+    gemm_q4_grp_mf_c(x_q_base, w_q4_blk, x_stride, k_chunks16, n_frames, acc_out);
 }
 
 void unpack_q4_to_s8_c(const uint8_t *src_q4, int8_t *dst_s8, int n_vecs16) {
@@ -135,8 +147,14 @@ extern "C" void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, in
 extern "C" void pie_gemm_s8_16_mf(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out) {
     gemm_s8_16_mf_c(x_q_base, w_blk, k_chunks16, n_frames, acc_out);
 }
+extern "C" void pie_gemm_s8_16_blk_mf(const int8_t *x_q_base, const int8_t *w_base, int k_chunks16, int n_blocks, int n_frames, int32_t *acc_out) {
+    gemm_s8_16_blk_mf_c(x_q_base, w_base, k_chunks16, n_blocks, n_frames, acc_out);
+}
 extern "C" void pie_gemm_q4_grp_mf(const int8_t *x_q_base, const uint8_t *w_q4_grp, int x_stride, int g_chunks16, int n_frames, int32_t *acc_out) {
     gemm_q4_grp_mf_c(x_q_base, w_q4_grp, x_stride, g_chunks16, n_frames, acc_out);
+}
+extern "C" void pie_gemm_q4_row_mf(const int8_t *x_q_base, const uint8_t *w_q4_blk, int x_stride, int k_chunks16, int n_frames, int32_t *acc_out, int8_t *w_s8_scratch) {
+    gemm_q4_row_mf_c(x_q_base, w_q4_blk, x_stride, k_chunks16, n_frames, acc_out, w_s8_scratch);
 }
 extern "C" void pie_unpack_q4_to_s8(const uint8_t *src_q4, int8_t *dst_s8, int n_vecs16) {
     unpack_q4_to_s8_c(src_q4, dst_s8, n_vecs16);
@@ -257,6 +275,36 @@ bool pie_self_test(bool verbose) {
         }
     }
 
+    // 3b. pie_gemm_s8_16_blk_mf (Attention Q@K^T & P@V マルチクエリ)
+    if (ok) {
+        auto *xb = static_cast<int8_t *>(alloc_aligned(4 * 256, true));
+        auto *wb = static_cast<int8_t *>(alloc_aligned(16 * 48 * 16, true));
+        auto *rb = static_cast<int32_t *>(alloc_aligned(4 * 256 * sizeof(int32_t), true));
+        auto *gb = static_cast<int32_t *>(alloc_aligned(4 * 256 * sizeof(int32_t), true));
+        if (!xb || !wb || !rb || !gb) {
+            ok = false;
+        } else {
+            const int bcfgs[][3] = {{3, 16, 4}, {16, 3, 4}, {4, 7, 3}};
+            for (auto &cf : bcfgs) {
+                int kc = cf[0], nb = cf[1], nf = cf[2];
+                for (int i = 0; i < nf * kc * 16; i++) xb[i] = next_s8();
+                for (int i = 0; i < nb * kc * 256; i++) wb[i] = next_s8();
+                gemm_s8_16_blk_mf_c(xb, wb, kc, nb, nf, rb);
+                pie_gemm_s8_16_blk_mf(xb, wb, kc, nb, nf, gb);
+                for (int o = 0; o < nf * nb * 16; o++) {
+                    if (rb[o] != gb[o]) {
+                        if (verbose) std::printf("[PIE] FAIL blk_mf kc=%d nb=%d nf=%d o=%d ref=%ld got=%ld\n", kc, nb, nf, o, (long)rb[o], (long)gb[o]);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+            if (verbose && ok) std::printf("[PIE] gemm_s8_16_blk_mf: max_diff=0\n");
+        }
+        free_aligned(xb); free_aligned(wb); free_aligned(rb); free_aligned(gb);
+    }
+
     // 4. Q4_1 カーネル (pie_gemm_q4_grp_mf & pie_unpack_q4_to_s8)
     if (ok) {
         auto *xm = static_cast<int8_t *>(alloc_aligned(16 * 256, true));
@@ -292,6 +340,36 @@ bool pie_self_test(bool verbose) {
                 } else if (verbose) {
                     std::printf("[PIE] unpack_q4_to_s8: max_diff=0\n");
                 }
+            }
+            if (ok) {
+                // pie_gemm_q4_row_mf: K=256 (1 タイル) と K=1024 (4 タイル QACC 累算) のビット一致検証
+                auto *xr = static_cast<int8_t *>(alloc_aligned(16 * 1024, true));
+                auto *wr = static_cast<uint8_t *>(alloc_aligned(64 * 128, true));
+                auto *ws = static_cast<int8_t *>(alloc_aligned(4096, true));
+                if (!xr || !wr || !ws) {
+                    ok = false;
+                } else {
+                    const int rcfgs[][3] = {{16, 1, 256}, {16, 12, 256}, {64, 5, 1024}, {64, 16, 1024}};
+                    for (auto &cf : rcfgs) {
+                        int kc = cf[0], nf = cf[1], xst = cf[2];
+                        for (int i = 0; i < nf * xst; i++) xr[i] = next_s8();
+                        for (int i = 0; i < kc * 128; i++) wr[i] = (uint8_t)next_s8();
+                        gemm_q4_row_mf_c(xr, wr, xst, kc, nf, ref_q, ws);
+                        pie_gemm_q4_row_mf(xr, wr, xst, kc, nf, got_q, ws);
+                        for (int o = 0; o < nf * 16; o++) {
+                            if (ref_q[o] != got_q[o]) {
+                                if (verbose) std::printf("[PIE] FAIL q4_row kc=%d nf=%d o=%d ref=%ld got=%ld\n", kc, nf, o, (long)ref_q[o], (long)got_q[o]);
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+                    }
+                    if (verbose && ok) std::printf("[PIE] gemm_q4_row_mf (K=256,1024): max_diff=0\n");
+                }
+                free_aligned(xr);
+                free_aligned(wr);
+                free_aligned(ws);
             }
         }
         free_aligned(xm);

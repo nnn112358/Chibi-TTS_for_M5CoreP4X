@@ -171,7 +171,7 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
             continue;
         }
 
-        // L1 ブロック化 multi-block PIE + PSRAM バースト書込み
+        // L1 ブロック化 multi-block PIE + 連続バースト書込み（32 KB L1 D-cache に厳密収容）
         const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));
         parallel_for_chunks(T, frame_chunk, [&](int t0, int t1) {
             const int cnt = t1 - t0;

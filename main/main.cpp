@@ -292,7 +292,7 @@ extern "C" void app_main() {
 
     st.req_queue = xQueueCreate(8, sizeof(SpeakRequest *));
     xTaskCreatePinnedToCore(tts_worker_task, "chibi_tts", 24576, nullptr, 5, nullptr, 0);
-    xTaskCreatePinnedToCore(serial_task, "chibi_ser", 8192, nullptr, 4, nullptr, 0);
+    xTaskCreatePinnedToCore(serial_task, "chibi_ser", 10240, nullptr, 4, nullptr, 0);
 
     while (true) {
         M5.update();

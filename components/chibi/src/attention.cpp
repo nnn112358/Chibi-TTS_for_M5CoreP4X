@@ -343,7 +343,6 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
         const auto &elut = exp_neg_lut();
         const float *rot_c = rot ? rot->cos_tab.data() : nullptr;
         const float *rot_s = rot ? rot->sin_tab.data() : nullptr;
-        alignas(16) int32_t acc_v[64];
         alignas(16) int8_t tmp_kv[64];
         alignas(16) float tmp_f[64];
         alignas(16) float tmp_f2[64];
@@ -451,9 +450,11 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
             AlignedBuf<float>  q_s_head((size_t)Tq_eff, false);
             AlignedBuf<float>  m_row((size_t)Tq_eff, false);
             AlignedBuf<float>  l_row((size_t)Tq_eff, false);
+            constexpr int Q_BATCH = 4;
             alignas(16) float   scores[FLASH_BK];
-            alignas(16) int32_t acc_k[FLASH_BK];
-            alignas(16) int8_t  p_q[FLASH_BK];
+            alignas(16) int32_t acc_k_b[Q_BATCH * FLASH_BK];
+            alignas(16) int8_t  p_q_b[Q_BATCH * FLASH_BK];
+            alignas(16) int32_t acc_v_b[Q_BATCH * 64];
 
             for (int h = h0; h < h1; h++) {
                 const int h_off = h * D;
@@ -472,57 +473,78 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
                     pack_kv_range(h_off, kb0, bk_cnt, bk_pad, bk_blocks,
                                   k_pack_p, k_s_p, v_pack_p, v_s_p, v_col_sum);
 
-                    for (int qe = 0; qe < Tq_eff; qe++) {
-                        const int8_t *qq = q_q_head.data() + (size_t)qe * D;
-                        const float qs_scaled = q_s_head[qe] * inv_sqrt_d;
+                    for (int qe0 = 0; qe0 < Tq_eff; qe0 += Q_BATCH) {
+                        const int q_cnt = std::min(Q_BATCH, Tq_eff - qe0);
+                        const int8_t *qq_b = q_q_head.data() + (size_t)qe0 * D;
 
-                        if (use_pie) pie_gemv_s8_16_multi(qq, k_pack_p, D_chunks, bk_blocks, acc_k);
-                        else gemv_s8_16_multi_c(qq, k_pack_p, D_chunks, bk_blocks, acc_k);
+                        if (use_pie) pie_gemm_s8_16_blk_mf(qq_b, k_pack_p, D_chunks, bk_blocks, q_cnt, acc_k_b);
+                        else gemm_s8_16_blk_mf_c(qq_b, k_pack_p, D_chunks, bk_blocks, q_cnt, acc_k_b);
 
-                        float m_new = 0.0f, alpha = 0.0f, l_tile = 0.0f, pw_scale = 0.0f;
-                        bool active = sdpa_tile_softmax_quant(acc_k, k_s_p, v_s_p, qs_scaled,
-                                                              bk_cnt, bk_pad, first_tile, m_row[qe],
-                                                              elut, scores, p_q,
-                                                              m_new, alpha, l_tile, pw_scale);
-                        if (!active) {
-                            if (first_tile) {
-                                std::memset(ctx_ptr + (size_t)qe * C + h_off, 0, (size_t)D * sizeof(float));
-                                m_row[qe] = m_new;
-                                l_row[qe] = 0.0f;
+                        int act_idx[Q_BATCH];
+                        float act_m[Q_BATCH], act_alpha[Q_BATCH], act_l[Q_BATCH], act_pw[Q_BATCH];
+                        int n_act = 0;
+                        for (int qi = 0; qi < q_cnt; qi++) {
+                            const int qe = qe0 + qi;
+                            float m_new = 0.0f, alpha = 0.0f, l_tile = 0.0f, pw_scale = 0.0f;
+                            bool active = sdpa_tile_softmax_quant(acc_k_b + (size_t)qi * bk_pad, k_s_p, v_s_p,
+                                                                  q_s_head[qe] * inv_sqrt_d,
+                                                                  bk_cnt, bk_pad, first_tile, m_row[qe],
+                                                                  elut, scores, p_q_b + (size_t)n_act * bk_pad,
+                                                                  m_new, alpha, l_tile, pw_scale);
+                            if (!active) {
+                                if (first_tile) {
+                                    std::memset(ctx_ptr + (size_t)qe * C + h_off, 0, (size_t)D * sizeof(float));
+                                    m_row[qe] = m_new;
+                                    l_row[qe] = 0.0f;
+                                }
+                                continue;
                             }
-                            continue;
+                            act_idx[n_act] = qe;
+                            act_m[n_act] = m_new;
+                            act_alpha[n_act] = alpha;
+                            act_l[n_act] = l_tile;
+                            act_pw[n_act] = pw_scale;
+                            n_act++;
                         }
+                        if (n_act == 0) continue;
 
-                        if (use_pie) pie_gemv_s8_16_multi(p_q, v_pack_p, bk_blocks, D_chunks, acc_v);
-                        else gemv_s8_16_multi_c(p_q, v_pack_p, bk_blocks, D_chunks, acc_v);
+                        if (use_pie) pie_gemm_s8_16_blk_mf(p_q_b, v_pack_p, bk_blocks, D_chunks, n_act, acc_v_b);
+                        else gemm_s8_16_blk_mf_c(p_q_b, v_pack_p, bk_blocks, D_chunks, n_act, acc_v_b);
 
-                        float *dst = ctx_ptr + (size_t)qe * C + h_off;
-                        if (first_tile || alpha == 0.0f) {
-                            for (int d = 0; d < D; d += 4) {
-                                dst[d + 0] = (float)(acc_v[d + 0] + 127 * v_col_sum[d + 0]) * pw_scale;
-                                dst[d + 1] = (float)(acc_v[d + 1] + 127 * v_col_sum[d + 1]) * pw_scale;
-                                dst[d + 2] = (float)(acc_v[d + 2] + 127 * v_col_sum[d + 2]) * pw_scale;
-                                dst[d + 3] = (float)(acc_v[d + 3] + 127 * v_col_sum[d + 3]) * pw_scale;
+                        for (int ai = 0; ai < n_act; ai++) {
+                            const int qe = act_idx[ai];
+                            const float alpha = act_alpha[ai];
+                            const float l_tile = act_l[ai];
+                            const float pw_scale = act_pw[ai];
+                            const int32_t *av = acc_v_b + (size_t)ai * D;
+                            float *dst = ctx_ptr + (size_t)qe * C + h_off;
+                            if (first_tile || alpha == 0.0f) {
+                                for (int d = 0; d < D; d += 4) {
+                                    dst[d + 0] = (float)(av[d + 0] + 127 * v_col_sum[d + 0]) * pw_scale;
+                                    dst[d + 1] = (float)(av[d + 1] + 127 * v_col_sum[d + 1]) * pw_scale;
+                                    dst[d + 2] = (float)(av[d + 2] + 127 * v_col_sum[d + 2]) * pw_scale;
+                                    dst[d + 3] = (float)(av[d + 3] + 127 * v_col_sum[d + 3]) * pw_scale;
+                                }
+                                l_row[qe] = l_tile;
+                            } else if (alpha == 1.0f) {
+                                for (int d = 0; d < D; d += 4) {
+                                    dst[d + 0] += (float)(av[d + 0] + 127 * v_col_sum[d + 0]) * pw_scale;
+                                    dst[d + 1] += (float)(av[d + 1] + 127 * v_col_sum[d + 1]) * pw_scale;
+                                    dst[d + 2] += (float)(av[d + 2] + 127 * v_col_sum[d + 2]) * pw_scale;
+                                    dst[d + 3] += (float)(av[d + 3] + 127 * v_col_sum[d + 3]) * pw_scale;
+                                }
+                                l_row[qe] += l_tile;
+                            } else {
+                                for (int d = 0; d < D; d += 4) {
+                                    dst[d + 0] = dst[d + 0] * alpha + (float)(av[d + 0] + 127 * v_col_sum[d + 0]) * pw_scale;
+                                    dst[d + 1] = dst[d + 1] * alpha + (float)(av[d + 1] + 127 * v_col_sum[d + 1]) * pw_scale;
+                                    dst[d + 2] = dst[d + 2] * alpha + (float)(av[d + 2] + 127 * v_col_sum[d + 2]) * pw_scale;
+                                    dst[d + 3] = dst[d + 3] * alpha + (float)(av[d + 3] + 127 * v_col_sum[d + 3]) * pw_scale;
+                                }
+                                l_row[qe] = l_row[qe] * alpha + l_tile;
                             }
-                            l_row[qe] = l_tile;
-                        } else if (alpha == 1.0f) {
-                            for (int d = 0; d < D; d += 4) {
-                                dst[d + 0] += (float)(acc_v[d + 0] + 127 * v_col_sum[d + 0]) * pw_scale;
-                                dst[d + 1] += (float)(acc_v[d + 1] + 127 * v_col_sum[d + 1]) * pw_scale;
-                                dst[d + 2] += (float)(acc_v[d + 2] + 127 * v_col_sum[d + 2]) * pw_scale;
-                                dst[d + 3] += (float)(acc_v[d + 3] + 127 * v_col_sum[d + 3]) * pw_scale;
-                            }
-                            l_row[qe] += l_tile;
-                        } else {
-                            for (int d = 0; d < D; d += 4) {
-                                dst[d + 0] = dst[d + 0] * alpha + (float)(acc_v[d + 0] + 127 * v_col_sum[d + 0]) * pw_scale;
-                                dst[d + 1] = dst[d + 1] * alpha + (float)(acc_v[d + 1] + 127 * v_col_sum[d + 1]) * pw_scale;
-                                dst[d + 2] = dst[d + 2] * alpha + (float)(acc_v[d + 2] + 127 * v_col_sum[d + 2]) * pw_scale;
-                                dst[d + 3] = dst[d + 3] * alpha + (float)(acc_v[d + 3] + 127 * v_col_sum[d + 3]) * pw_scale;
-                            }
-                            l_row[qe] = l_row[qe] * alpha + l_tile;
+                            m_row[qe] = act_m[ai];
                         }
-                        m_row[qe] = m_new;
                     }
                 }
 
@@ -550,9 +572,11 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
         int8_t *v_pack_ptr = reinterpret_cast<int8_t *>(arena + sz_qq + sz_qs + sz_kp + sz_ks);
         float  *v_s_ptr    = reinterpret_cast<float  *>(arena + sz_qq + sz_qs + sz_kp + sz_ks + sz_vp);
 
+        constexpr int Q_BATCH = 4;
         alignas(16) float scores[FLASH_BK];
-        alignas(16) int32_t acc_k[FLASH_BK];
-        alignas(16) int8_t p_q[FLASH_BK];
+        alignas(16) int32_t acc_k_b[Q_BATCH * FLASH_BK];
+        alignas(16) int8_t p_q_b[Q_BATCH * FLASH_BK];
+        alignas(16) int32_t acc_v_b[Q_BATCH * 64];
 
         for (int h = h0; h < h1; h++) {
             const int h_off = h * D;
@@ -561,24 +585,33 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
             pack_kv_range(h_off, 0, Tk_eff, Tk_pad, Tk_blocks,
                           k_pack_ptr, k_s_ptr, v_pack_ptr, v_s_ptr, v_col_sum);
 
-            for (int qe = 0; qe < Tq_eff; qe++) {
-                const int8_t *qq = q_q_ptr + (size_t)qe * D;
-                const float qs_scaled = q_s_ptr[qe] * inv_sqrt_d;
+            for (int qe0 = 0; qe0 < Tq_eff; qe0 += Q_BATCH) {
+                const int q_cnt = std::min(Q_BATCH, Tq_eff - qe0);
+                const int8_t *qq_b = q_q_ptr + (size_t)qe0 * D;
 
-                if (use_pie) pie_gemv_s8_16_multi(qq, k_pack_ptr, D_chunks, Tk_blocks, acc_k);
-                else gemv_s8_16_multi_c(qq, k_pack_ptr, D_chunks, Tk_blocks, acc_k);
+                if (use_pie) pie_gemm_s8_16_blk_mf(qq_b, k_pack_ptr, D_chunks, Tk_blocks, q_cnt, acc_k_b);
+                else gemm_s8_16_blk_mf_c(qq_b, k_pack_ptr, D_chunks, Tk_blocks, q_cnt, acc_k_b);
 
-                float pw_scale = sdpa_softmax_quant(acc_k, k_s_ptr, v_s_ptr, qs_scaled, Tk_eff, Tk_pad, elut, scores, p_q);
+                float pw_s[Q_BATCH];
+                for (int qi = 0; qi < q_cnt; qi++) {
+                    pw_s[qi] = sdpa_softmax_quant(acc_k_b + (size_t)qi * Tk_pad, k_s_ptr, v_s_ptr,
+                                                  q_s_ptr[qe0 + qi] * inv_sqrt_d, Tk_eff, Tk_pad,
+                                                  elut, scores, p_q_b + (size_t)qi * Tk_pad);
+                }
 
-                if (use_pie) pie_gemv_s8_16_multi(p_q, v_pack_ptr, Tk_blocks, D_chunks, acc_v);
-                else gemv_s8_16_multi_c(p_q, v_pack_ptr, Tk_blocks, D_chunks, acc_v);
+                if (use_pie) pie_gemm_s8_16_blk_mf(p_q_b, v_pack_ptr, Tk_blocks, D_chunks, q_cnt, acc_v_b);
+                else gemm_s8_16_blk_mf_c(p_q_b, v_pack_ptr, Tk_blocks, D_chunks, q_cnt, acc_v_b);
 
-                float *dst = ctx_ptr + (size_t)qe * C + h_off;
-                for (int d = 0; d < D; d += 4) {
-                    dst[d + 0] = (float)(acc_v[d + 0] + 127 * v_col_sum[d + 0]) * pw_scale;
-                    dst[d + 1] = (float)(acc_v[d + 1] + 127 * v_col_sum[d + 1]) * pw_scale;
-                    dst[d + 2] = (float)(acc_v[d + 2] + 127 * v_col_sum[d + 2]) * pw_scale;
-                    dst[d + 3] = (float)(acc_v[d + 3] + 127 * v_col_sum[d + 3]) * pw_scale;
+                for (int qi = 0; qi < q_cnt; qi++) {
+                    const float pw_scale = pw_s[qi];
+                    const int32_t *av = acc_v_b + (size_t)qi * D;
+                    float *dst = ctx_ptr + (size_t)(qe0 + qi) * C + h_off;
+                    for (int d = 0; d < D; d += 4) {
+                        dst[d + 0] = (float)(av[d + 0] + 127 * v_col_sum[d + 0]) * pw_scale;
+                        dst[d + 1] = (float)(av[d + 1] + 127 * v_col_sum[d + 1]) * pw_scale;
+                        dst[d + 2] = (float)(av[d + 2] + 127 * v_col_sum[d + 2]) * pw_scale;
+                        dst[d + 3] = (float)(av[d + 3] + 127 * v_col_sum[d + 3]) * pw_scale;
+                    }
                 }
             }
         }

@@ -32,7 +32,7 @@
   </defs>
   <rect x="0" y="0" width="1240" height="724" rx="12" fill="#f8fafc"/>
   <text x="28" y="34" class="title">Chibi-TTS for M5Stack CoreP4X — 4 動作モード &amp; パイプライン比較</text>
-  <text x="28" y="54" class="subtitle">Q4_1 Hybrid model.bin (10.49 MB, 起動 3.14 s, PSRAM 空き 18.0 MiB)  |  合成のみ RTF 0.167（5.99×）＆ 全体 0.230（4.35×）</text>
+  <text x="28" y="54" class="subtitle">Q4_1 Hybrid model.bin (10.49 MB, 起動 3.14 s, PSRAM 空き 18.0 MiB)  |  合成のみ RTF 0.167（6.00×）＆ 全体 0.227（4.41×）</text>
   <rect x="808" y="21" width="84" height="26" rx="13" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.2"/>
   <circle cx="821" cy="34" r="4.2" fill="#dc2626"/>
   <text x="831" y="38" class="pill" style="fill:#b91c1c;">NORMAL</text>
@@ -58,13 +58,13 @@
   <text x="63" y="192" class="badge" style="fill:#b91c1c;">NORMAL / ECO</text>
   <text x="60" y="208" class="small">・per-row Q4_1 PIE 展開 (かな一致 99.1%)</text>
   <text x="60" y="224" class="small">・アクセント層 Attention: fp32 高精度保持</text>
-  <text x="60" y="240" class="small">・所要時間: 1,194 ms (ECO 1,204 ms)</text>
+  <text x="60" y="240" class="small">・所要時間: 1,138 ms (ECO 1,146 ms)</text>
   <rect x="52" y="256" width="246" height="70" rx="6" fill="#ffffff" stroke="#bfdbfe" stroke-width="1"/>
   <rect x="52" y="256" width="4" height="70" rx="2" fill="#2563eb"/>
   <text x="63" y="270" class="badge" style="fill:#1d4ed8;">FAST / FAST+ECO</text>
   <text x="60" y="286" class="small">・Q4_1 PIE + アクセント層 int8 PIE 化</text>
   <text x="60" y="302" class="small">・出力ヘッド y.out も動的 int8 化</text>
-  <text x="60" y="318" class="small">・所要時間: 1,071〜1,088 ms（-10%）</text>
+  <text x="60" y="318" class="small">・所要時間: 1,029〜1,041 ms（-10%）</text>
   <line x1="311" y1="224" x2="326" y2="224" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="330" y="114" width="224" height="222" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <circle cx="348" cy="134" r="10" fill="#64748b"/>
@@ -77,32 +77,32 @@
   <text x="351" y="192" class="badge" style="fill:#b91c1c;">NORMAL / ECO</text>
   <text x="348" y="208" class="small">・int8 PIE + RoPE（4 層）</text>
   <text x="348" y="224" class="small">・発話長予測（Duration）</text>
-  <text x="348" y="240" class="small">・所要時間: 352 ms</text>
+  <text x="348" y="240" class="small">・所要時間: 344 ms</text>
   <rect x="340" y="256" width="204" height="70" rx="6" fill="#ffffff" stroke="#bfdbfe" stroke-width="1"/>
   <rect x="340" y="256" width="4" height="70" rx="2" fill="#2563eb"/>
   <text x="351" y="270" class="badge" style="fill:#1d4ed8;">FAST / FAST+ECO</text>
   <text x="348" y="286" class="small">・NORMAL と完全同一処理</text>
   <text x="348" y="302" class="small">・音声長・リズム構造を維持</text>
-  <text x="348" y="318" class="small">・所要時間: 348〜352 ms</text>
+  <text x="348" y="318" class="small">・所要時間: 345〜351 ms</text>
   <line x1="557" y1="224" x2="572" y2="224" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="576" y="114" width="324" height="222" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <circle cx="594" cy="134" r="10" fill="#ea580c"/>
   <text x="594" y="138" text-anchor="middle" class="stage-num">3</text>
   <text x="610" y="138" class="stage-name">声 NN (pros 2層 + acou 5層)</text>
   <rect x="588" y="150" width="300" height="20" rx="10" fill="#eff6ff"/>
-  <text x="738.0" y="164" text-anchor="middle" class="badge" style="fill:#1d4ed8;">6文 -55%（約 2.24× 高速）</text>
+  <text x="738.0" y="164" text-anchor="middle" class="badge" style="fill:#1d4ed8;">6文 -54%（約 2.19× 高速）</text>
   <rect x="586" y="178" width="304" height="70" rx="6" fill="#ffffff" stroke="#fecaca" stroke-width="1"/>
   <rect x="586" y="178" width="4" height="70" rx="2" fill="#dc2626"/>
   <text x="597" y="192" class="badge" style="fill:#b91c1c;">NORMAL / ECO</text>
   <text x="594" y="208" class="small">・int8 フル T×T Attn (FlashAttn BK=256) + フル FFN</text>
-  <text x="594" y="224" class="small">・29.9s 単文も PSRAM +4MiB 効果で RT 0.97 完走</text>
-  <text x="594" y="240" class="small">・所要時間: 3,873 ms（25s 単文 22.1s）</text>
+  <text x="594" y="224" class="small">・29.9s 単文も PSRAM +4MiB 効果で RT 0.94 完走</text>
+  <text x="594" y="240" class="small">・所要時間: 3,791 ms（25s 単文 21.3s）</text>
   <rect x="586" y="256" width="304" height="70" rx="6" fill="#ffffff" stroke="#bfdbfe" stroke-width="1"/>
   <rect x="586" y="256" width="4" height="70" rx="2" fill="#2563eb"/>
   <text x="597" y="270" class="badge" style="fill:#1d4ed8;">FAST / FAST+ECO</text>
   <text x="594" y="286" class="small">・U-Net 型 T/2 (pros 2 + acou 4) + 最終層フル復元</text>
   <text x="594" y="302" class="small">・5-tap 畳込 DW + FlashAttn + 動的 int8 出力ヘッド</text>
-  <text x="594" y="318" class="small">・所要時間: 1,732 ms（25s 単文 8.8s）</text>
+  <text x="594" y="318" class="small">・所要時間: 1,731 ms（25s 単文 8.4s）</text>
   <line x1="903" y1="224" x2="918" y2="224" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="922" y="114" width="276" height="222" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <circle cx="940" cy="134" r="10" fill="#059669"/>
@@ -115,13 +115,13 @@
   <text x="943" y="192" class="badge" style="fill:#b91c1c;">NORMAL / ECO</text>
   <text x="940" y="208" class="small">・75% 重複 + 融合 PIE s16 BFP FFT + 疎 FFT</text>
   <text x="940" y="224" class="small">・Inv2Sin LUT + 2コア並列 pulses &amp; cep</text>
-  <text x="940" y="240" class="small">・所要時間: 1,149 ms（無劣化高速化）</text>
+  <text x="940" y="240" class="small">・所要時間: 1,145 ms（無劣化高速化）</text>
   <rect x="932" y="256" width="256" height="70" rx="6" fill="#ffffff" stroke="#bfdbfe" stroke-width="1"/>
   <rect x="932" y="256" width="4" height="70" rx="2" fill="#2563eb"/>
   <text x="943" y="270" class="badge" style="fill:#1d4ed8;">FAST / FAST+ECO</text>
   <text x="940" y="286" class="small">・50% 重複 (sqrt-Hann) + 融合 PIE s16 FFT</text>
   <text x="940" y="302" class="small">・疎ケプストラム + breath 単一 FFT + 2コア</text>
-  <text x="940" y="318" class="small">・所要時間: 535 ms（実時間 28.8×）</text>
+  <text x="940" y="318" class="small">・所要時間: 535 ms（実時間 28.7×）</text>
   <rect x="24" y="368" width="584" height="332" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
   <text x="42" y="394" class="panel-title">2. 処理時間内訳（標準 6 文合計・PIE 2 コア）</text>
   <text x="42" y="412" class="panel-sub">yamato: 音声 15.382 秒 ／ mio: 音声 17.035 秒</text>
@@ -146,79 +146,79 @@
   <line x1="493.1" y1="448" x2="493.1" y2="666" stroke="#f1f5f9" stroke-width="1"/>
   <text x="493.1" y="682" text-anchor="middle" class="small">8 s</text>
   <text x="148.0" y="470" text-anchor="end" class="bar-label" style="fill:#b91c1c;">NORMAL / yamato</text>
-  <rect x="158.0" y="454" width="49.2" height="24" rx="2" fill="#6366f1"/>
-  <text x="183.0" y="469.5" text-anchor="middle" class="bar-in">1194</text>
-  <rect x="208.0" y="454" width="13.9" height="24" rx="2" fill="#64748b"/>
-  <rect x="222.8" y="454" width="45.3" height="24" rx="2" fill="#f59e0b"/>
-  <text x="245.8" y="469.5" text-anchor="middle" class="bar-in">1101</text>
-  <rect x="268.9" y="454" width="115.3" height="24" rx="2" fill="#ea580c"/>
-  <text x="326.9" y="469.5" text-anchor="middle" class="bar-in">2772</text>
-  <rect x="385.0" y="454" width="47.3" height="24" rx="2" fill="#10b981"/>
-  <text x="409.0" y="469.5" text-anchor="middle" class="bar-in">1149</text>
-  <text x="441.1" y="469.5" class="bar-tot">6,568 ms</text>
-  <text x="158.0" y="494" class="bar-sub">RTF 0.427 (合成 0.349 / 2.86×)</text>
+  <rect x="158.0" y="454" width="46.9" height="24" rx="2" fill="#6366f1"/>
+  <text x="181.8" y="469.5" text-anchor="middle" class="bar-in">1138</text>
+  <rect x="205.7" y="454" width="13.6" height="24" rx="2" fill="#64748b"/>
+  <rect x="220.1" y="454" width="44.2" height="24" rx="2" fill="#f59e0b"/>
+  <text x="242.6" y="469.5" text-anchor="middle" class="bar-in">1075</text>
+  <rect x="265.1" y="454" width="112.9" height="24" rx="2" fill="#ea580c"/>
+  <text x="322.0" y="469.5" text-anchor="middle" class="bar-in">2716</text>
+  <rect x="378.9" y="454" width="47.1" height="24" rx="2" fill="#10b981"/>
+  <text x="402.8" y="469.5" text-anchor="middle" class="bar-in">1145</text>
+  <text x="434.8" y="469.5" class="bar-tot">6,419 ms</text>
+  <text x="158.0" y="494" class="bar-sub">RTF 0.417 (合成 0.343 / 2.91×)</text>
   <text x="148.0" y="526" text-anchor="end" class="bar-label" style="fill:#1d4ed8;">FAST+ECO / yamato</text>
-  <rect x="158.0" y="510" width="44.8" height="24" rx="2" fill="#6366f1"/>
-  <text x="180.8" y="525.5" text-anchor="middle" class="bar-in">1088</text>
-  <rect x="203.6" y="510" width="13.9" height="24" rx="2" fill="#64748b"/>
-  <rect x="218.3" y="510" width="19.4" height="24" rx="2" fill="#f59e0b"/>
-  <rect x="238.5" y="510" width="51.6" height="24" rx="2" fill="#ea580c"/>
-  <text x="264.7" y="525.5" text-anchor="middle" class="bar-in">1250</text>
-  <rect x="290.9" y="510" width="21.6" height="24" rx="2" fill="#10b981"/>
-  <text x="302.1" y="525.5" text-anchor="middle" class="bar-in">535</text>
-  <text x="321.3" y="525.5" class="bar-tot">3,707 ms</text>
-  <text x="158.0" y="550" class="bar-sub">RTF 0.241 (合成 0.170 / 5.87×)  -44%</text>
+  <rect x="158.0" y="510" width="42.8" height="24" rx="2" fill="#6366f1"/>
+  <text x="179.8" y="525.5" text-anchor="middle" class="bar-in">1041</text>
+  <rect x="201.6" y="510" width="13.9" height="24" rx="2" fill="#64748b"/>
+  <rect x="216.3" y="510" width="19.4" height="24" rx="2" fill="#f59e0b"/>
+  <rect x="236.5" y="510" width="51.5" height="24" rx="2" fill="#ea580c"/>
+  <text x="262.6" y="525.5" text-anchor="middle" class="bar-in">1249</text>
+  <rect x="288.8" y="510" width="21.6" height="24" rx="2" fill="#10b981"/>
+  <text x="300.0" y="525.5" text-anchor="middle" class="bar-in">535</text>
+  <text x="319.2" y="525.5" class="bar-tot">3,658 ms</text>
+  <text x="158.0" y="550" class="bar-sub">RTF 0.238 (合成 0.170 / 5.88×)  -43%</text>
   <text x="148.0" y="582" text-anchor="end" class="bar-label" style="fill:#b91c1c;">NORMAL / mio</text>
-  <rect x="158.0" y="566" width="49.2" height="24" rx="2" fill="#6366f1"/>
-  <text x="183.0" y="581.5" text-anchor="middle" class="bar-in">1195</text>
-  <rect x="208.0" y="566" width="14.0" height="24" rx="2" fill="#64748b"/>
-  <rect x="222.8" y="566" width="52.2" height="24" rx="2" fill="#f59e0b"/>
-  <text x="249.3" y="581.5" text-anchor="middle" class="bar-in">1265</text>
-  <rect x="275.8" y="566" width="132.0" height="24" rx="2" fill="#ea580c"/>
-  <text x="342.2" y="581.5" text-anchor="middle" class="bar-in">3170</text>
-  <rect x="408.5" y="566" width="45.6" height="24" rx="2" fill="#10b981"/>
-  <text x="431.7" y="581.5" text-anchor="middle" class="bar-in">1107</text>
-  <text x="462.9" y="581.5" class="bar-tot">7,089 ms</text>
-  <text x="158.0" y="606" class="bar-sub">RTF 0.416 (合成 0.346 / 2.89×)</text>
+  <rect x="158.0" y="566" width="46.9" height="24" rx="2" fill="#6366f1"/>
+  <text x="181.8" y="581.5" text-anchor="middle" class="bar-in">1138</text>
+  <rect x="205.7" y="566" width="13.6" height="24" rx="2" fill="#64748b"/>
+  <rect x="220.1" y="566" width="50.4" height="24" rx="2" fill="#f59e0b"/>
+  <text x="245.7" y="581.5" text-anchor="middle" class="bar-in">1223</text>
+  <rect x="271.3" y="566" width="127.7" height="24" rx="2" fill="#ea580c"/>
+  <text x="335.6" y="581.5" text-anchor="middle" class="bar-in">3069</text>
+  <rect x="399.8" y="566" width="45.4" height="24" rx="2" fill="#10b981"/>
+  <text x="422.9" y="581.5" text-anchor="middle" class="bar-in">1103</text>
+  <text x="454.0" y="581.5" class="bar-tot">6,877 ms</text>
+  <text x="158.0" y="606" class="bar-sub">RTF 0.404 (合成 0.337 / 2.97×)</text>
   <text x="148.0" y="638" text-anchor="end" class="bar-label" style="fill:#1d4ed8;">FAST+ECO / mio</text>
-  <rect x="158.0" y="622" width="44.8" height="24" rx="2" fill="#6366f1"/>
-  <text x="180.8" y="637.5" text-anchor="middle" class="bar-in">1088</text>
-  <rect x="203.6" y="622" width="13.9" height="24" rx="2" fill="#64748b"/>
-  <rect x="218.3" y="622" width="21.9" height="24" rx="2" fill="#f59e0b"/>
-  <text x="229.7" y="637.5" text-anchor="middle" class="bar-in">541</text>
-  <rect x="241.0" y="622" width="57.4" height="24" rx="2" fill="#ea580c"/>
-  <text x="270.1" y="637.5" text-anchor="middle" class="bar-in">1390</text>
-  <rect x="299.2" y="622" width="23.8" height="24" rx="2" fill="#10b981"/>
-  <text x="311.5" y="637.5" text-anchor="middle" class="bar-in">587</text>
-  <text x="331.8" y="637.5" class="bar-tot">3,959 ms</text>
-  <text x="158.0" y="662" class="bar-sub">RTF 0.232 (合成 0.169 / 5.93×)  -44%</text>
+  <rect x="158.0" y="622" width="42.8" height="24" rx="2" fill="#6366f1"/>
+  <text x="179.8" y="637.5" text-anchor="middle" class="bar-in">1041</text>
+  <rect x="201.6" y="622" width="13.9" height="24" rx="2" fill="#64748b"/>
+  <rect x="216.3" y="622" width="21.7" height="24" rx="2" fill="#f59e0b"/>
+  <text x="227.5" y="637.5" text-anchor="middle" class="bar-in">537</text>
+  <rect x="238.7" y="622" width="57.5" height="24" rx="2" fill="#ea580c"/>
+  <text x="267.9" y="637.5" text-anchor="middle" class="bar-in">1393</text>
+  <rect x="297.1" y="622" width="23.8" height="24" rx="2" fill="#10b981"/>
+  <text x="309.4" y="637.5" text-anchor="middle" class="bar-in">587</text>
+  <text x="329.7" y="637.5" class="bar-tot">3,908 ms</text>
+  <text x="158.0" y="662" class="bar-sub">RTF 0.229 (合成 0.168 / 5.94×)  -43%</text>
   <rect x="624" y="368" width="592" height="332" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
   <text x="642" y="394" class="panel-title">3. 速度・音質精度・メモリのトレードオフ（モード比較）</text>
-  <text x="642" y="412" class="panel-sub">緑文字は優位項目（FAST 単体は合成 0.167 / 5.99×・全体 0.230 / 4.35×）</text>
+  <text x="642" y="412" class="panel-sub">緑文字は優位項目（FAST 単体は合成 0.167 / 6.00×・全体 0.227 / 4.41×）</text>
   <rect x="634" y="422" width="572" height="24" rx="4" fill="#f1f5f9"/>
   <text x="640" y="438" class="tbl-h">評価項目</text>
   <text x="814" y="438" class="tbl-h" style="fill:#b91c1c;">NORMAL</text>
   <text x="938" y="438" class="tbl-h" style="fill:#0f766e;">ECO</text>
   <text x="1062" y="438" class="tbl-h" style="fill:#1d4ed8;">FAST+ECO</text>
   <text x="640" y="466" class="tbl-k">RTF 合成のみ（6文）</text>
-  <text x="814" y="466" class="tbl-v" style="fill:#475569;">0.349 (2.86×)</text>
-  <text x="938" y="466" class="tbl-v" style="fill:#475569;">0.349 (2.87×)</text>
-  <text x="1062" y="466" class="tbl-v" style="fill:#047857;">0.169〜0.170 (5.93×)</text>
+  <text x="814" y="466" class="tbl-v" style="fill:#475569;">0.343 (2.91×)</text>
+  <text x="938" y="466" class="tbl-v" style="fill:#475569;">0.345 (2.90×)</text>
+  <text x="1062" y="466" class="tbl-v" style="fill:#047857;">0.168〜0.170 (5.94×)</text>
   <line x1="638" y1="479" x2="1202" y2="479" stroke="#f1f5f9" stroke-width="1"/>
   <text x="640" y="495" class="tbl-k">RTF 読み+合成（6文）</text>
-  <text x="814" y="495" class="tbl-v" style="fill:#475569;">0.427 (2.34×)</text>
-  <text x="938" y="495" class="tbl-v" style="fill:#475569;">0.427 (2.34×)</text>
-  <text x="1062" y="495" class="tbl-v" style="fill:#047857;">0.232〜0.241 (4.30×)</text>
+  <text x="814" y="495" class="tbl-v" style="fill:#475569;">0.417 (2.40×)</text>
+  <text x="938" y="495" class="tbl-v" style="fill:#475569;">0.419 (2.38×)</text>
+  <text x="1062" y="495" class="tbl-v" style="fill:#047857;">0.229〜0.238 (4.36×)</text>
   <line x1="638" y1="508" x2="1202" y2="508" stroke="#f1f5f9" stroke-width="1"/>
   <text x="640" y="524" class="tbl-k">25.0 s 単文 全体 RTF</text>
-  <text x="814" y="524" class="tbl-v" style="fill:#475569;">0.884 (22.1 s)</text>
-  <text x="938" y="524" class="tbl-v" style="fill:#475569;">0.884 (22.1 s)</text>
-  <text x="1062" y="524" class="tbl-v" style="fill:#047857;">0.350 (8.8 s / 2.9×)</text>
+  <text x="814" y="524" class="tbl-v" style="fill:#475569;">0.854 (21.3 s)</text>
+  <text x="938" y="524" class="tbl-v" style="fill:#475569;">0.854 (21.3 s)</text>
+  <text x="1062" y="524" class="tbl-v" style="fill:#047857;">0.336 (8.4 s / 3.0×)</text>
   <line x1="638" y1="537" x2="1202" y2="537" stroke="#f1f5f9" stroke-width="1"/>
   <text x="640" y="553" class="tbl-k">29.9 s 単文 全体 RTF</text>
-  <text x="814" y="553" class="tbl-v" style="fill:#475569;">0.972 (29.1 s)</text>
-  <text x="938" y="553" class="tbl-v" style="fill:#475569;">0.972 (29.1 s)</text>
-  <text x="1062" y="553" class="tbl-v" style="fill:#047857;">0.378 (11.3 s / 2.6×)</text>
+  <text x="814" y="553" class="tbl-v" style="fill:#475569;">0.940 (28.1 s)</text>
+  <text x="938" y="553" class="tbl-v" style="fill:#475569;">0.940 (28.1 s)</text>
+  <text x="1062" y="553" class="tbl-v" style="fill:#047857;">0.356 (10.7 s / 2.8×)</text>
   <line x1="638" y1="566" x2="1202" y2="566" stroke="#f1f5f9" stroke-width="1"/>
   <text x="640" y="582" class="tbl-k">音質: F0 誤差 (fp32 比)</text>
   <text x="814" y="582" class="tbl-v" style="fill:#047857;">2.41 cent</text>
@@ -231,9 +231,9 @@
   <text x="1062" y="611" class="tbl-v" style="fill:#475569;">1.459 dB</text>
   <line x1="638" y1="624" x2="1202" y2="624" stroke="#f1f5f9" stroke-width="1"/>
   <text x="640" y="640" class="tbl-k">空き内部 SRAM (待機/最小)</text>
-  <text x="814" y="640" class="tbl-v" style="fill:#475569;">59.6 / 57.0 KiB</text>
-  <text x="938" y="640" class="tbl-v" style="fill:#047857;">254.3 / 251.6 KiB</text>
-  <text x="1062" y="640" class="tbl-v" style="fill:#047857;">254.3 / 251.6 KiB</text>
+  <text x="814" y="640" class="tbl-v" style="fill:#475569;">59.8 / 57.1 KiB</text>
+  <text x="938" y="640" class="tbl-v" style="fill:#047857;">254.5 / 251.8 KiB</text>
+  <text x="1062" y="640" class="tbl-v" style="fill:#047857;">254.4 / 251.8 KiB</text>
   <line x1="638" y1="653" x2="1202" y2="653" stroke="#f1f5f9" stroke-width="1"/>
   <text x="640" y="669" class="tbl-k">作業 PSRAM (6文 / 29.9s)</text>
   <text x="814" y="669" class="tbl-v" style="fill:#475569;">1.94 / 15.75 MiB</text>

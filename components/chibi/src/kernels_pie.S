@@ -230,6 +230,119 @@ pie_gemm_s8_16_mf:
     ret
     .size   pie_gemm_s8_16_mf, .-pie_gemm_s8_16_mf
 
+/* 複数ブロック × 複数フレーム一括 GEMM（Attention Q@K^T & P@V 向け・末尾 1 回 fence・転置不要）:
+ *   a0: const int8_t *x_q_base (16B aligned, [n_frames, k_chunks16 * 16])
+ *   a1: const int8_t *w_base   (16B aligned, [n_blocks, k_chunks16 * 256])
+ *   a2: int k_chunks16         (K_pad / 16 >= 1)
+ *   a3: int n_blocks           (>= 1)
+ *   a4: int n_frames           (>= 1)
+ *   a5: int32_t *acc_out       (16B aligned, [n_frames, n_blocks * 16] 行連続出力)
+ *   使用レジスタ: q0, q1, q2, q4, q5 (q3 不使用, esp.lp.setup 不使用)
+ */
+    .section .iram1.pie_gemm_s8_16_blk_mf, "ax", @progbits
+    .option norvc
+    .global pie_gemm_s8_16_blk_mf
+    .type   pie_gemm_s8_16_blk_mf, @function
+    .balign 4
+pie_gemm_s8_16_blk_mf:
+    blez    a3, .Lbmf_ret_imm
+    blez    a4, .Lbmf_ret_imm
+    blez    a2, .Lbmf_ret_imm
+    addi    sp, sp, -32
+    sw      s0,  0(sp)
+    sw      s1,  4(sp)
+    sw      s2,  8(sp)
+    sw      s3, 12(sp)
+    sw      s4, 16(sp)
+    sw      s5, 20(sp)
+
+    mv      s0, a0                      # s0 = x_q_base
+    mv      s1, a1                      # s1 = cur w_blk
+    slli    s2, a3, 6                   # s2 = acc_row_stride = n_blocks * 64 B
+    addi    s2, s2, -64                 # s2 = acc_step_after_st = (n_blocks - 1) * 64 B
+    mv      s3, a3                      # s3 = blocks_rem
+    mv      s4, a4                      # s4 = n_frames
+    mv      s5, a5                      # s5 = acc_col_base (advances +64 per block)
+    addi    t2, a2, -1                  # t2 = k_chunks16 - 1
+
+.Lbmf_blk:
+    mv      a0, s0                      # reset x_q_base
+    mv      a5, s5                      # reset acc_col_base
+    mv      t0, s4                      # frame_cnt = n_frames
+
+.Lbmf_frame:
+    esp.zero.qacc
+    mv      a1, s1                      # reset w_blk (L1 hot across all n_frames!)
+    esp.vld.128.ip  q1, a1, 16
+    esp.vld.128.ip  q2, a1, 16
+    mv      t1, t2
+    beqz    t1, .Lbmf_last
+
+.Lbmf_chunk:
+    esp.vld.128.ip               q0, a0, 16
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 1
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 2
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 3
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 4
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 5
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 6
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 7
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 8
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 9
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 10
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 11
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 12
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 13
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 14
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 15
+    addi    t1, t1, -1
+    bnez    t1, .Lbmf_chunk
+
+.Lbmf_last:
+    esp.vld.128.ip               q0, a0, 16
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 1
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 2
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 3
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 4
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 5
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 6
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 7
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 8
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 9
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 10
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 11
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 12
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 13
+    esp.vsmulas.s8.qacc          q4, q0, 14
+    esp.vsmulas.s8.qacc          q5, q0, 15
+
+    esp.st.qacc.l.l.128.ip  a5, 16
+    esp.st.qacc.l.h.128.ip  a5, 16
+    esp.st.qacc.h.l.128.ip  a5, 16
+    esp.st.qacc.h.h.128.ip  a5, 16
+    add     a5, a5, s2                  # next frame's slot for this block
+    addi    t0, t0, -1
+    bnez    t0, .Lbmf_frame
+
+    mv      s1, a1                      # a1 already points to next w_blk!
+    addi    s5, s5, 64                  # acc_col_base += 16 int32s
+    addi    s3, s3, -1
+    bnez    s3, .Lbmf_blk
+
+    fence
+    lw      s0,  0(sp)
+    lw      s1,  4(sp)
+    lw      s2,  8(sp)
+    lw      s3, 12(sp)
+    lw      s4, 16(sp)
+    lw      s5, 20(sp)
+    addi    sp, sp, 32
+.Lbmf_ret_imm:
+    ret
+    .size   pie_gemm_s8_16_blk_mf, .-pie_gemm_s8_16_blk_mf
+
 /* 16-bit 複素 Radix-2 FFT ステージ (len >= 4, 4 複素バタフライ同時 PIE SIMD):
  *   a0: int16_t *z         (16B aligned, 2*N int16 = interleaved [re0,im0,re1,im1,...])
  *   a1: const int16_t *tw  (16B aligned, 2*len int16: shift=0 なら Q15, shift=1 なら Q14)
@@ -648,3 +761,154 @@ pie_unpack_q4_to_s8:
 .Luq4_done:
     ret
     .size   pie_unpack_q4_to_s8, .-pie_unpack_q4_to_s8
+
+/* Q4_1 per-row 融合マルチフレーム GEMM（256-K タイル展開 + QACC 直接累算・末尾 1 回 fence・コピーゼロ）:
+ *   a0: const int8_t *x_q_base   (16B aligned, [n_frames, x_stride])
+ *   a1: const uint8_t *w_q4_blk  (16B aligned, k_chunks16 * 128 bytes)
+ *   a2: int x_stride             (フレーム間バイトストライド, 16 の倍数)
+ *   a3: int k_chunks16           (K_pad / 16 >= 1, 例: 16 for K=256, 64 for K=1024)
+ *   a4: int n_frames             (>= 1)
+ *   a5: int32_t *acc_out         (16B aligned, [n_frames, 16] int32)
+ *   a6: int8_t *w_s8_scratch     (16B aligned, min(k_chunks16, 16) * 256 bytes, L1 スタック)
+ *   使用レジスタ: q0, q1, q2, q4, q5, q7 (q3 不使用, esp.lp.setup 不使用)
+ */
+    .section .iram1.pie_gemm_q4_row_mf, "ax", @progbits
+    .option norvc
+    .global pie_gemm_q4_row_mf
+    .type   pie_gemm_q4_row_mf, @function
+    .balign 4
+pie_gemm_q4_row_mf:
+    blez    a4, .Lq4r_ret_imm
+    blez    a3, .Lq4r_ret_imm
+    addi    sp, sp, -32
+    sw      s0,  0(sp)
+    sw      s1,  4(sp)
+    sw      s2,  8(sp)
+    sw      s3, 12(sp)
+    sw      s4, 16(sp)
+    sw      s5, 20(sp)
+
+    mv      s2, a0                      # s2 = x_q_tile_base
+    mv      s1, a1                      # s1 = w_q4_ptr
+    mv      s3, a3                      # s3 = k_chunks_rem
+    mv      s4, a4                      # s4 = n_frames
+    mv      s5, a5                      # s5 = acc_out_base
+    mv      t6, a6                      # t6 = w_s8_scratch
+    li      t5, 1                       # t5 = first_tile_flag (1 -> zero qacc, 0 -> ld qacc)
+
+    li      a0, 4
+    esp.movx.w.sar  a0                  # SAR = 4
+    la      a0, .Lpie_mask_0f
+    esp.vld.128.ip  q7, a0, 0           # q7 = {0x0F, ...}
+
+.Lq4r_ktile:
+    li      t4, 16                      # tile_kc = min(k_chunks_rem, 16)
+    bge     s3, t4, .Lq4r_kc_ok
+    mv      t4, s3
+.Lq4r_kc_ok:
+    # Step 1: 4-bit パック重み (tile_kc * 8 × 16B) → L1 w_s8_scratch (fence なし)
+    mv      a1, s1                      # a1 = w_q4_ptr
+    mv      s0, t6                      # s0 = w_s8_scratch dst
+    slli    t0, t4, 3                   # t0 = tile_kc * 8
+.Lq4r_unp:
+    esp.vld.128.ip  q1, a1, 16
+    esp.andq        q4, q1, q7
+    esp.vsr.u32     q5, q1
+    esp.andq        q5, q5, q7
+    esp.vst.128.ip  q4, s0, 16
+    esp.vst.128.ip  q5, s0, 16
+    addi            t0, t0, -1
+    bnez            t0, .Lq4r_unp
+    mv      s1, a1                      # 保存: 次タイル用 w_q4_ptr
+
+    # Step 2: n_frames × tile_kc フルスピード int8 PIE MAC (ストライド直接読出し)
+    mv      a0, s2                      # a0 = x_q_tile_base
+    mv      a5, s5                      # a5 = acc_out_base
+    slli    t3, t4, 4                   # t3 = tile_k_bytes = tile_kc * 16
+    sub     t3, a2, t3                  # t3 = x_stride - tile_k_bytes
+    addi    t2, t4, -1                  # t2 = tile_kc - 1
+    mv      t0, s4                      # t0 = frame_cnt
+
+.Lq4r_frame:
+    beqz    t5, .Lq4r_ld_acc
+    esp.zero.qacc
+    j       .Lq4r_acc_ready
+.Lq4r_ld_acc:
+    mv                      a4, a5
+    esp.ld.qacc.l.l.128.ip  a4, 16
+    esp.ld.qacc.l.h.128.ip  a4, 16
+    esp.ld.qacc.h.l.128.ip  a4, 16
+    esp.ld.qacc.h.h.128.ip  a4, 16
+.Lq4r_acc_ready:
+    mv      a1, t6                      # a1 = w_s8_scratch (L1 hot)
+    esp.vld.128.ip  q1, a1, 16
+    esp.vld.128.ip  q2, a1, 16
+    mv      t1, t2
+    beqz    t1, .Lq4r_last
+
+.Lq4r_chunk:
+    esp.vld.128.ip               q0, a0, 16
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 1
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 2
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 3
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 4
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 5
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 6
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 7
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 8
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 9
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 10
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 11
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 12
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 13
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 14
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 15
+    addi    t1, t1, -1
+    bnez    t1, .Lq4r_chunk
+
+.Lq4r_last:
+    esp.vld.128.ip               q0, a0, 16
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 1
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 2
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 3
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 4
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 5
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 6
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 7
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 8
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 9
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 10
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 11
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 12
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 13
+    esp.vsmulas.s8.qacc          q4, q0, 14
+    esp.vsmulas.s8.qacc          q5, q0, 15
+
+    esp.st.qacc.l.l.128.ip  a5, 16
+    esp.st.qacc.l.h.128.ip  a5, 16
+    esp.st.qacc.h.l.128.ip  a5, 16
+    esp.st.qacc.h.h.128.ip  a5, 16
+
+    add     a0, a0, t3
+    addi    t0, t0, -1
+    bnez    t0, .Lq4r_frame
+
+    slli    t0, t4, 4                   # tile_k_bytes
+    add     s2, s2, t0                  # x_q_tile_base += tile_k_bytes
+    sub     s3, s3, t4                  # k_chunks_rem -= tile_kc
+    li      t5, 0                       # 次タイル以降は QACC 累算
+    bnez    s3, .Lq4r_ktile
+
+    fence
+    lw      s0,  0(sp)
+    lw      s1,  4(sp)
+    lw      s2,  8(sp)
+    lw      s3, 12(sp)
+    lw      s4, 16(sp)
+    lw      s5, 20(sp)
+    addi    sp, sp, 32
+.Lq4r_ret_imm:
+    ret
+    .size   pie_gemm_q4_row_mf, .-pie_gemm_q4_row_mf

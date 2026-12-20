@@ -85,41 +85,14 @@ IRAM_ATTR void q4_grp_gemm_block(const int8_t * __restrict xq_t0, const uint8_t 
     }
 }
 
-// per-row Q4_1 1 出力ブロック: PIE ニブル展開 (2 KB → 4 KB L1) + 既存 4.5 GMAC/s pie_gemm_s8_16_mf
+// per-row Q4_1 1 出力ブロック: 融合 PIE カーネル (256-K タイル展開 + QACC 直接累算・1 回 fence・コピーゼロ)
 IRAM_ATTR void q4_row_gemm_block(const int8_t * __restrict x_q_t0, const uint8_t * __restrict w_blk,
-                                 int K_pad, int cnt, bool use_pie, int32_t * __restrict acc_out) {
-    alignas(16) int8_t w_s8[4096];  // 256 * 16 B (L1 常駐)
-    if (K_pad <= 256) {
-        if (use_pie) {
-            pie_unpack_q4_to_s8(w_blk, w_s8, K_pad / 2);
-            pie_gemm_s8_16_mf(x_q_t0, w_s8, K_pad / 16, cnt, acc_out);
-        } else {
-            unpack_q4_to_s8_c(w_blk, w_s8, K_pad / 2);
-            gemm_s8_16_mf_c(x_q_t0, w_s8, K_pad / 16, cnt, acc_out);
-        }
-        return;
-    }
-    alignas(16) int8_t xq_sub[16 * 256];
-    alignas(16) int32_t acc_part[16 * 16];
-    std::memset(acc_out, 0, (size_t)cnt * 16 * sizeof(int32_t));
-    for (int k0 = 0; k0 < K_pad; k0 += 256) {
-        const int k_len = std::min(256, K_pad - k0);
-        for (int ti = 0; ti < cnt; ti++) {
-            std::memcpy(xq_sub + (size_t)ti * k_len, x_q_t0 + (size_t)ti * K_pad + k0, (size_t)k_len);
-        }
-        if (use_pie) {
-            pie_unpack_q4_to_s8(w_blk + (size_t)k0 * 8, w_s8, k_len / 2);
-            pie_gemm_s8_16_mf(xq_sub, w_s8, k_len / 16, cnt, acc_part);
-        } else {
-            unpack_q4_to_s8_c(w_blk + (size_t)k0 * 8, w_s8, k_len / 2);
-            gemm_s8_16_mf_c(xq_sub, w_s8, k_len / 16, cnt, acc_part);
-        }
-        for (int i = 0; i < cnt * 16; i += 4) {
-            acc_out[i + 0] += acc_part[i + 0];
-            acc_out[i + 1] += acc_part[i + 1];
-            acc_out[i + 2] += acc_part[i + 2];
-            acc_out[i + 3] += acc_part[i + 3];
-        }
+                                 int K_pad, int cnt, bool use_pie, int32_t * __restrict acc_out,
+                                 int8_t * __restrict w_s8_scratch) {
+    if (use_pie) {
+        pie_gemm_q4_row_mf(x_q_t0, w_blk, K_pad, K_pad / 16, cnt, acc_out, w_s8_scratch);
+    } else {
+        gemm_q4_row_mf_c(x_q_t0, w_blk, K_pad, K_pad / 16, cnt, acc_out, w_s8_scratch);
     }
 }
 
@@ -292,12 +265,19 @@ void matmul_q4_row_packed(const int8_t *x_q, const float *x_scale, const float *
     const float *xm_eff = xm_eff_buf.data();
 
     dispatch_small_t_or_frames(T, n_blocks, [&](int t0, int cnt, int b0, int b1) {
+        alignas(16) int8_t xq_batch[4096];
+        alignas(16) int8_t w_s8[4096];
         alignas(16) int32_t acc_mf[16 * 16];
-        const int8_t *xq_t0 = x_q + (size_t)t0 * K_pad;
+        const bool batch_fits = ((size_t)cnt * K_pad <= sizeof(xq_batch));
+        if (batch_fits) {
+            std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
+        }
+        const int8_t *xq_src = batch_fits ? xq_batch : (x_q + (size_t)t0 * K_pad);
+
         for (int bi = b0; bi < b1; bi++) {
             const int o0 = bi * 16;
             const int sub_n = std::min(16, N - o0);
-            q4_row_gemm_block(xq_t0, w_pack + (size_t)bi * blk_bytes, K_pad, cnt, use_pie, acc_mf);
+            q4_row_gemm_block(xq_src, w_pack + (size_t)bi * blk_bytes, K_pad, cnt, use_pie, acc_mf, w_s8);
 
             const float *ws_p = w_scale + o0;
             const float *wm_p = w_min + o0;
@@ -310,11 +290,22 @@ void matmul_q4_row_packed(const int8_t *x_q, const float *x_scale, const float *
                 const float xm = use_asym ? x_mid[t] : 0.0f;
                 const int32_t *ap = acc_mf + (size_t)ti * 16;
                 float *dst = out + (size_t)t * out_stride + o0;
-                for (int o = 0; o < sub_n; o++) {
-                    float v = (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + (bp_p ? bp_p[o] : 0.0f);
-                    if (use_asym) v += xm * rs_p[o];
-                    if (add_to_out) dst[o] += v;
-                    else dst[o] = v;
+                if (add_to_out) {
+                    if (use_asym) {
+                        for (int o = 0; o < sub_n; o++)
+                            dst[o] += (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + xm * rs_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    } else {
+                        for (int o = 0; o < sub_n; o++)
+                            dst[o] += (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    }
+                } else {
+                    if (use_asym) {
+                        for (int o = 0; o < sub_n; o++)
+                            dst[o] = (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + xm * rs_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    } else {
+                        for (int o = 0; o < sub_n; o++)
+                            dst[o] = (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    }
                 }
             }
         }
@@ -345,14 +336,16 @@ void matmul_q4_row_fused_act_quant(const int8_t *x_q, const float *x_scale, cons
         // Tile 0: cols 0..511
         parallel_for_chunks(T, balanced_chunk(T, 16), [&](int t0, int t1) {
             const int cnt = t1 - t0;
+            alignas(16) int8_t xq_batch[16 * 256];
+            alignas(16) int8_t w_s8[4096];
             alignas(16) int32_t acc_mf[16 * 16];
             float mn_loc[16], mx_loc[16];
             for (int ti = 0; ti < cnt; ti++) { mn_loc[ti] = 1e30f; mx_loc[ti] = -1e30f; }
-            const int8_t *xq_t0 = x_q + (size_t)t0 * K_pad;
+            std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
 
             for (int bi = 0; bi < HALF_BLK; bi++) {
                 const int o0 = bi * 16;
-                q4_row_gemm_block(xq_t0, w_pack + (size_t)bi * blk_bytes, K_pad, cnt, use_pie, acc_mf);
+                q4_row_gemm_block(xq_batch, w_pack + (size_t)bi * blk_bytes, K_pad, cnt, use_pie, acc_mf, w_s8);
                 const float *bp_p = bias ? (bias + o0) : nullptr;
                 for (int ti = 0; ti < cnt; ti++) {
                     const int t = t0 + ti;
@@ -367,17 +360,19 @@ void matmul_q4_row_fused_act_quant(const int8_t *x_q, const float *x_scale, cons
         // Tile 1: cols 512..1023 → SRAM 融合量子化
         parallel_for_chunks(T, balanced_chunk(T, 4), [&](int t0, int t1) {
             const int cnt = t1 - t0;
+            alignas(16) int8_t xq_batch[4 * 256];
+            alignas(16) int8_t w_s8[4096];
             alignas(16) int32_t acc_mf[4 * 16];
             alignas(16) float work_hi[4][HALF_N];
             alignas(16) int8_t oq_sram[1024];
             float mn_loc[4], mx_loc[4];
             for (int ti = 0; ti < cnt; ti++) { mn_loc[ti] = mn_all[t0 + ti]; mx_loc[ti] = mx_all[t0 + ti]; }
-            const int8_t *xq_t0 = x_q + (size_t)t0 * K_pad;
+            std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
 
             for (int bi = 0; bi < HALF_BLK; bi++) {
                 const int o0 = bi * 16;
                 const int go = HALF_N + o0;
-                q4_row_gemm_block(xq_t0, w_pack + (size_t)(HALF_BLK + bi) * blk_bytes, K_pad, cnt, use_pie, acc_mf);
+                q4_row_gemm_block(xq_batch, w_pack + (size_t)(HALF_BLK + bi) * blk_bytes, K_pad, cnt, use_pie, acc_mf, w_s8);
                 const float *bp_p = bias ? (bias + go) : nullptr;
                 for (int ti = 0; ti < cnt; ti++) {
                     const int t = t0 + ti;
