@@ -64,8 +64,10 @@ Chibi-TTS_for_M5CoreP4X/
 ├── tools/
 │   ├── convert.py              # 公式 safetensors 重み → model.bin 変換
 │   └── serial_cmd.py           # USB シリアル制御・計測・実機検証 CLI
-└── docs/                       # ベンチマーク JSON & SVG グラフ
+└── docs/                       # 実装・ベンチマークレポート (REPORT.md)、JSON & SVG グラフ
 ```
+
+> 実装計画・事前試算・アーキテクチャ詳細・全ベンチマーク結果の詳細は [**docs/REPORT.md**](docs/REPORT.md) を参照してください。
 
 ---
 
