@@ -156,13 +156,17 @@ private:
     float ready_[32];
 };
 
-// ---------------------------------------------------------------- Radix-4 / Mixed-Radix FFT (N=256, 512)
+// ---------------------------------------------------------------- Radix-4 / Mixed-Radix fp32 + PIE s16 FFT (N=256, 512)
 template <int N> struct Fft {
+    static constexpr int TW_ELEMS = (N - 4) * 2;
     float c[N], s[N];      // W_N^k (k = 0..N-1)
-    float win[N], win2[N]; // Hann 窓・二乗窓（75% 重複用、内部 SRAM 常駐）
-    float win_sqrt[N];     // sqrt-Hann 窓 sin(pi*i/N)（50% 重複 COLA 高速モード用、w^2 の和 = 1.0 厳密）
-    uint16_t perm[N];      // DIT 入力順: re[i] = X[perm[i]]
+    float win[N], win2[N]; // Hann 窓・二乗窓（75% 重複用）
+    float win_sqrt[N];     // sqrt-Hann 窓 sin(pi*i/N)（50% 重複 COLA 高速モード用）
+    uint16_t perm[N];      // Radix-4 DIT 入力順: re[i] = X[perm[i]]
     uint16_t inv_perm[N];  // 逆写像: inv_perm[perm[i]] = i
+    uint16_t bitrev[N];    // Radix-2 ビット反転表 (PIE s16 FFT 用、自己逆写像)
+    alignas(16) int16_t tw_q15[TW_ELEMS];  // ステージ連続 Q15 回転因子 (len=4..N/2)
+    alignas(16) int16_t tw_q14[TW_ELEMS];  // ステージ連続 Q14 回転因子 (shift=1 用)
     Fft() {
         for (int i = 0; i < N; i++) {
             float sv, cv;
@@ -174,6 +178,7 @@ template <int N> struct Fft {
             win2[i] = w * w;
             win_sqrt[i] = fast_sinf(3.14159265358979323846f * (float)i / (float)N);
         }
+        constexpr int BITS = (N == 512) ? 9 : 8;
         for (int i = 0; i < N; i++) {
             int n = 0;
             if constexpr (N == 512) {
@@ -190,6 +195,20 @@ template <int N> struct Fft {
             }
             perm[i] = (uint16_t)n;
             inv_perm[n] = (uint16_t)i;
+            int r = 0;
+            for (int b = 0; b < BITS; b++) r = (r << 1) | ((i >> b) & 1);
+            bitrev[i] = (uint16_t)r;
+        }
+        for (int len = 4; len < N; len *= 2) {
+            int off = (len - 4) * 2;
+            int step = N / (len * 2);
+            for (int k = 0; k < len; k++) {
+                float cv = c[k * step], sv = s[k * step];
+                tw_q15[off + 2 * k]     = (int16_t)std::lround(cv * 32767.0f);
+                tw_q15[off + 2 * k + 1] = (int16_t)std::lround(sv * 32767.0f);
+                tw_q14[off + 2 * k]     = (int16_t)std::lround(cv * 16384.0f);
+                tw_q14[off + 2 * k + 1] = (int16_t)std::lround(sv * 16384.0f);
+            }
         }
     }
 };
@@ -345,7 +364,55 @@ IRAM_ATTR void fft_butterflies_from(const Fft<N> &t, float * __restrict re, floa
     }
 }
 
-// ---------------------------------------------------------------- 単一バッチ FFT フィルタ（全 3 FFT ゼロコピー置換 + IRAM 配置）
+inline int16_t fast_round_s16(float x) {
+    return (int16_t)((int)(x + 32768.5f) - 32768);
+}
+
+inline int abs_i32(int32_t v) {
+    int32_t m = v >> 31;
+    return (int)((v ^ m) - m);
+}
+
+// PIE SIMD 16-bit ブロック浮動小数点 (BFP) FFT 本体（入力 z[2*N] はビット反転済・[-26000, 26000]）
+template <int N>
+IRAM_ATTR float fft_s16_exec(const Fft<N> &t, int16_t * __restrict z, float in_scale) {
+    // Stage 1 + Stage 2 融合 4 点 Radix-4 (>> 2 でオーバーフロー完全防止、回転因子乗算ゼロ + init_ma 同時算出)
+    int ma = 0;
+    for (int i = 0; i < N; i += 4) {
+        int16_t *p = z + i * 2;
+        int32_t r0 = p[0], i0 = p[1], r1 = p[2], i1 = p[3];
+        int32_t r2 = p[4], i2 = p[5], r3 = p[6], i3 = p[7];
+        int32_t t0r = r0 + r1, t0i = i0 + i1;
+        int32_t t1r = r0 - r1, t1i = i0 - i1;
+        int32_t t2r = r2 + r3, t2i = i2 + i3;
+        int32_t t3r = r2 - r3, t3i = i2 - i3;
+        int32_t y0 = (t0r + t2r) >> 2, y1 = (t0i + t2i) >> 2;
+        int32_t y2 = (t1r + t3i) >> 2, y3 = (t1i - t3r) >> 2;
+        int32_t y4 = (t0r - t2r) >> 2, y5 = (t0i - t2i) >> 2;
+        int32_t y6 = (t1r - t3i) >> 2, y7 = (t1i + t3r) >> 2;
+        p[0] = (int16_t)y0; p[1] = (int16_t)y1;
+        p[2] = (int16_t)y2; p[3] = (int16_t)y3;
+        p[4] = (int16_t)y4; p[5] = (int16_t)y5;
+        p[6] = (int16_t)y6; p[7] = (int16_t)y7;
+        int a0 = abs_i32(y0), a1 = abs_i32(y1), a2 = abs_i32(y2), a3 = abs_i32(y3);
+        int a4 = abs_i32(y4), a5 = abs_i32(y5), a6 = abs_i32(y6), a7 = abs_i32(y7);
+        int m01 = a0 > a1 ? a0 : a1, m23 = a2 > a3 ? a2 : a3;
+        int m45 = a4 > a5 ? a4 : a5, m67 = a6 > a7 ? a6 : a7;
+        int m03 = m01 > m23 ? m01 : m23, m47 = m45 > m67 ? m45 : m67;
+        int m = m03 > m47 ? m03 : m47;
+        if (m > ma) ma = m;
+    }
+
+    int sh = pie_is_enabled()
+        ? pie_fft_s16_all(z, t.tw_q15, t.tw_q14, N, ma)
+        : fft_s16_all_c(z, t.tw_q15, t.tw_q14, N, ma);
+    return in_scale * (float)(1 << (2 + sh));
+}
+
+// ---------------------------------------------------------------- 単一バッチ FFT フィルタ（無劣化: x/y PIE s16 BFP FFT + 疎ケプストラム厳密 FFT）
+// コンパクト cep0/cep1:
+//   N=256: cep[0..NOISE_CEP-1] (32 floats)
+//   N=512: cep[0..CAUSAL-1] (80 causal) + cep[CAUSAL..CAUSAL+ANTI-1] (16 anti, p=496..511)
 template <int N>
 IRAM_ATTR void filter_batch_one(const Fft<N> &fft,
                                 const float * __restrict in, const float * __restrict cep0, const float * __restrict cep1,
@@ -355,27 +422,183 @@ IRAM_ATTR void filter_batch_one(const Fft<N> &fft,
     const auto &sc = sincos_lut();
     const auto &ex = exp_clamped_lut();
     const float *win = fft.win;
-    const uint16_t *perm = fft.perm;
-    const uint16_t *inv_perm = fft.inv_perm;
+    const uint16_t *bitrev = fft.bitrev;
 
-    float x_re[N], x_im[N], h_re[N], h_im[N];
+    float h_re[N], h_im[N];
+    alignas(16) int16_t xz[2 * N];
 
-    // 順方向 FFT 2 本分の入力を直接 perm 順でロード（置換コピー不要！）
-    for (int i = 0; i < N; i++) {
-        int p = perm[i];
-        float w = win[p];
-        x_re[i] = in[p] * w;
-        x_im[i] = in[hop + p] * w;
-        h_re[i] = cep0[p];
-        h_im[i] = cep1[p];
+    float x_peak = 0.0f;
+    for (int i = 0; i < N + hop; i += 4) {
+        float m0 = std::fmax(std::fabs(in[i + 0]), std::fabs(in[i + 1]));
+        float m1 = std::fmax(std::fabs(in[i + 2]), std::fabs(in[i + 3]));
+        x_peak = std::fmax(x_peak, std::fmax(m0, m1));
     }
-    fft_butterflies(fft, x_re, x_im);
-    fft_butterflies(fft, h_re, h_im);
+    float x_in_scale = (x_peak > 1e-12f) ? (x_peak / 26000.0f) : 1.0f;
+    float x_inv = (x_peak > 1e-12f) ? (26000.0f / x_peak) : 0.0f;
 
-    float y_re[N], y_im[N];
+    for (int i = 0; i < N; i++) {
+        int b = bitrev[i];
+        float wb = win[b] * x_inv;
+        xz[2 * i]     = fast_round_s16(in[b] * wb);
+        xz[2 * i + 1] = fast_round_s16(in[hop + b] * wb);
+    }
+    float xs = fft_s16_exec<N>(fft, xz, x_in_scale);
+
+    // 疎ケプストラム厳密 FFT（非ゼロ要素のみから開始し、フル FFT と数学的に完全等価）
+    if constexpr (N == 256) {
+        bool same_shape = (!phase0 && !phase1 && cep0[1] == cep1[1] && cep0[2] == cep1[2] && cep0[3] == cep1[3]);
+        if (same_shape) {
+            for (int m = 0; m < 16; m++) {
+                int low4 = ((m & 3) << 2) | (m >> 2);
+                float ar = cep0[low4], br = cep0[16 + low4];
+                float *hr = h_re + m * 16;
+                float *hi = h_im + m * 16;
+                hr[0]  = ar + br; hi[0]  = 0.f;
+                hr[4]  = ar;      hi[4]  = -br;
+                hr[8]  = ar - br; hi[8]  = 0.f;
+                hr[12] = ar;      hi[12] = br;
+                for (int k = 1; k < 4; k++) {
+                    float c1 = fft.c[k * 16], s1 = fft.s[k * 16];
+                    float r1r = br * c1, r1i = br * s1;
+                    hr[k]      = ar + r1r; hi[k]      = r1i;
+                    hr[k + 4]  = ar + r1i; hi[k + 4]  = -r1r;
+                    hr[k + 8]  = ar - r1r; hi[k + 8]  = -r1i;
+                    hr[k + 12] = ar - r1i; hi[k + 12] = r1r;
+                }
+            }
+            fft_butterflies_from(fft, h_re, h_im, 16);
+
+            float exp_dg = fast_expf(cep1[0] - cep0[0]);
+            float y_peak = 0.0f;
+            {
+                float g0 = ex(h_re[0]), g1 = g0 * exp_dg;
+                float a_re = (float)xz[0] * xs * g0;
+                float a_im = -((float)xz[1] * xs * g1);
+                h_re[0] = a_re; h_im[0] = a_im;
+                y_peak = std::fmax(y_peak, std::fmax(std::fabs(a_re), std::fabs(a_im)));
+            }
+            {
+                constexpr int H = N / 2;
+                float g0 = ex(h_re[H]), g1 = g0 * exp_dg;
+                float a_re = (float)xz[2 * H] * xs * g0;
+                float a_im = -((float)xz[2 * H + 1] * xs * g1);
+                h_re[H] = a_re; h_im[H] = a_im;
+                y_peak = std::fmax(y_peak, std::fmax(std::fabs(a_re), std::fabs(a_im)));
+            }
+            for (int k = 1; k < N / 2; k++) {
+                int m = N - k;
+                float ar = (float)xz[2 * k] * xs, ai = (float)xz[2 * k + 1] * xs;
+                float br = (float)xz[2 * m] * xs, bi = (float)xz[2 * m + 1] * xs;
+                float g0 = ex(h_re[k]);
+                float s0, c0;
+                sc.sincos(h_im[k], &s0, &c0);
+                c0 *= g0; s0 *= g0;
+                float c1 = c0 * exp_dg, s1 = s0 * exp_dg;
+
+                float r0 = 0.5f * (ar + br), i0 = 0.5f * (ai - bi);
+                float r1 = 0.5f * (ai + bi), i1 = 0.5f * (br - ar);
+
+                float yr0 = r0 * c0 - i0 * s0, yi0 = r0 * s0 + i0 * c0;
+                float yr1 = r1 * c1 - i1 * s1, yi1 = r1 * s1 + i1 * c1;
+                float p_re = yr0 - yi1, p_im = -(yi0 + yr1);
+                float q_re = yr0 + yi1, q_im = -(yr1 - yi0);
+                h_re[k] = p_re; h_im[k] = p_im;
+                h_re[m] = q_re; h_im[m] = q_im;
+                y_peak = std::fmax(y_peak, std::fmax(std::fmax(std::fabs(p_re), std::fabs(p_im)),
+                                                     std::fmax(std::fabs(q_re), std::fabs(q_im))));
+            }
+            float y_in_scale = (y_peak > 1e-12f) ? (y_peak / 26000.0f) : 1.0f;
+            float y_inv = (y_peak > 1e-12f) ? (26000.0f / y_peak) : 0.0f;
+            for (int i = 0; i < N; i++) {
+                int b = bitrev[i];
+                xz[2 * i]     = fast_round_s16(h_re[b] * y_inv);
+                xz[2 * i + 1] = fast_round_s16(h_im[b] * y_inv);
+            }
+            float ys = fft_s16_exec<N>(fft, xz, y_in_scale);
+            const float pos_scale = ys / (float)N;
+            const float neg_scale = -pos_scale;
+            for (int i = 0; i < N; i += 4) {
+                float w0 = win[i + 0], w1 = win[i + 1], w2 = win[i + 2], w3 = win[i + 3];
+                out0[i + 0] = (float)xz[2 * (i + 0)]     * pos_scale * w0;
+                out0[i + 1] = (float)xz[2 * (i + 1)]     * pos_scale * w1;
+                out0[i + 2] = (float)xz[2 * (i + 2)]     * pos_scale * w2;
+                out0[i + 3] = (float)xz[2 * (i + 3)]     * pos_scale * w3;
+                out1[i + 0] = (float)xz[2 * (i + 0) + 1] * neg_scale * w0;
+                out1[i + 1] = (float)xz[2 * (i + 1) + 1] * neg_scale * w1;
+                out1[i + 2] = (float)xz[2 * (i + 2) + 1] * neg_scale * w2;
+                out1[i + 3] = (float)xz[2 * (i + 3) + 1] * neg_scale * w3;
+            }
+            return;
+        }
+        for (int m = 0; m < 16; m++) {
+            int low4 = ((m & 3) << 2) | (m >> 2);
+            float ar = cep0[low4], ai = cep1[low4];
+            float br = cep0[16 + low4], bi = cep1[16 + low4];
+            float *hr = h_re + m * 16;
+            float *hi = h_im + m * 16;
+            hr[0]  = ar + br; hi[0]  = ai + bi;
+            hr[4]  = ar + bi; hi[4]  = ai - br;
+            hr[8]  = ar - br; hi[8]  = ai - bi;
+            hr[12] = ar - bi; hi[12] = ai + br;
+            for (int k = 1; k < 4; k++) {
+                float c1 = fft.c[k * 16], s1 = fft.s[k * 16];
+                float r1r = br * c1 - bi * s1;
+                float r1i = br * s1 + bi * c1;
+                hr[k]      = ar + r1r; hi[k]      = ai + r1i;
+                hr[k + 4]  = ar + r1i; hi[k + 4]  = ai - r1r;
+                hr[k + 8]  = ar - r1r; hi[k + 8]  = ai - r1i;
+                hr[k + 12] = ar - r1i; hi[k + 12] = ai + r1r;
+            }
+        }
+        fft_butterflies_from(fft, h_re, h_im, 16);
+    } else {
+        constexpr float SQRT1_2 = 0.7071067811865476f;
+        for (int m = 0; m < 64; m++) {
+            int low6 = ((m & 3) << 4) | (((m >> 2) & 3) << 2) | (m >> 4);
+            float *hr = h_re + m * 8;
+            float *hi = h_im + m * 8;
+            float ar = cep0[low6], ai = cep1[low6];
+            if (low6 < CAUSAL - 64) {
+                float cr = cep0[64 + low6], ci = cep1[64 + low6];
+                float r1r = (cr + ci) * SQRT1_2;
+                float r1i = (ci - cr) * SQRT1_2;
+                hr[0] = ar + cr;  hi[0] = ai + ci;
+                hr[1] = ar + r1r; hi[1] = ai + r1i;
+                hr[2] = ar + ci;  hi[2] = ai - cr;
+                hr[3] = ar + r1i; hi[3] = ai - r1r;
+                hr[4] = ar - cr;  hi[4] = ai - ci;
+                hr[5] = ar - r1r; hi[5] = ai - r1i;
+                hr[6] = ar - ci;  hi[6] = ai + cr;
+                hr[7] = ar - r1i; hi[7] = ai + r1r;
+            } else if (low6 >= 64 - ANTI) {
+                int idx = CAUSAL + (low6 - (64 - ANTI));
+                float br = cep0[idx], bi = cep1[idx];
+                float r3r = (br - bi) * SQRT1_2;
+                float r3i = (br + bi) * SQRT1_2;
+                hr[0] = ar + br;  hi[0] = ai + bi;
+                hr[1] = ar + r3r; hi[1] = ai + r3i;
+                hr[2] = ar - bi;  hi[2] = ai + br;
+                hr[3] = ar - r3i; hi[3] = ai + r3r;
+                hr[4] = ar - br;  hi[4] = ai - bi;
+                hr[5] = ar - r3r; hi[5] = ai - r3i;
+                hr[6] = ar + bi;  hi[6] = ai - br;
+                hr[7] = ar + r3i; hi[7] = ai - r3r;
+            } else {
+                hr[0] = ar; hr[1] = ar; hr[2] = ar; hr[3] = ar;
+                hr[4] = ar; hr[5] = ar; hr[6] = ar; hr[7] = ar;
+                hi[0] = ai; hi[1] = ai; hi[2] = ai; hi[3] = ai;
+                hi[4] = ai; hi[5] = ai; hi[6] = ai; hi[7] = ai;
+            }
+        }
+        fft_butterflies_from(fft, h_re, h_im, 8);
+    }
+
+    // スペクトル乗算（h_re/h_im をインプレース再利用し SRAM スタックを 4 KB 節約）
+    float y_peak = 0.0f;
     for (int k = 0; k <= N / 2; k++) {
         int m = (k == 0) ? 0 : (N - k);
-        float ar = x_re[k], ai = x_im[k], br = x_re[m], bi = x_im[m];
+        float ar = (float)xz[2 * k] * xs, ai = (float)xz[2 * k + 1] * xs;
+        float br = (float)xz[2 * m] * xs, bi = (float)xz[2 * m + 1] * xs;
         float cr = h_re[k], ci = h_im[k], dr = h_re[m], di = h_im[m];
 
         float g0 = ex(0.5f * (cr + dr));
@@ -398,33 +621,41 @@ IRAM_ATTR void filter_batch_one(const Fft<N> &fft,
             yi0 = 0.f;
             yi1 = 0.f;
         }
-        int pk = inv_perm[k];
-        int pm = inv_perm[m];
-        y_re[pk] = yr0 - yi1;
-        y_im[pk] = -(yi0 + yr1);
-        y_re[pm] = yr0 + yi1;
-        y_im[pm] = -(yr1 - yi0);
+        float a_re = yr0 - yi1, a_im = -(yi0 + yr1);
+        float b_re = yr0 + yi1, b_im = -(yr1 - yi0);
+        h_re[k] = a_re; h_im[k] = a_im;
+        h_re[m] = b_re; h_im[m] = b_im;
+        y_peak = std::fmax(y_peak, std::fmax(std::fmax(std::fabs(a_re), std::fabs(a_im)),
+                                             std::fmax(std::fabs(b_re), std::fabs(b_im))));
     }
-    fft_butterflies(fft, y_re, y_im);
 
-    const float pos_scale = 1.0f / (float)N;
-    const float neg_scale = -1.0f / (float)N;
+    float y_in_scale = (y_peak > 1e-12f) ? (y_peak / 26000.0f) : 1.0f;
+    float y_inv = (y_peak > 1e-12f) ? (26000.0f / y_peak) : 0.0f;
+    for (int i = 0; i < N; i++) {
+        int b = bitrev[i];
+        xz[2 * i]     = fast_round_s16(h_re[b] * y_inv);
+        xz[2 * i + 1] = fast_round_s16(h_im[b] * y_inv);
+    }
+    float ys = fft_s16_exec<N>(fft, xz, y_in_scale);
+
+    const float pos_scale = ys / (float)N;
+    const float neg_scale = -pos_scale;
     for (int i = 0; i < N; i += 4) {
         float w0 = win[i + 0], w1 = win[i + 1], w2 = win[i + 2], w3 = win[i + 3];
-        out0[i + 0] = y_re[i + 0] * pos_scale * w0;
-        out0[i + 1] = y_re[i + 1] * pos_scale * w1;
-        out0[i + 2] = y_re[i + 2] * pos_scale * w2;
-        out0[i + 3] = y_re[i + 3] * pos_scale * w3;
-        out1[i + 0] = y_im[i + 0] * neg_scale * w0;
-        out1[i + 1] = y_im[i + 1] * neg_scale * w1;
-        out1[i + 2] = y_im[i + 2] * neg_scale * w2;
-        out1[i + 3] = y_im[i + 3] * neg_scale * w3;
+        out0[i + 0] = (float)xz[2 * (i + 0)]     * pos_scale * w0;
+        out0[i + 1] = (float)xz[2 * (i + 1)]     * pos_scale * w1;
+        out0[i + 2] = (float)xz[2 * (i + 2)]     * pos_scale * w2;
+        out0[i + 3] = (float)xz[2 * (i + 3)]     * pos_scale * w3;
+        out1[i + 0] = (float)xz[2 * (i + 0) + 1] * neg_scale * w0;
+        out1[i + 1] = (float)xz[2 * (i + 1) + 1] * neg_scale * w1;
+        out1[i + 2] = (float)xz[2 * (i + 2) + 1] * neg_scale * w2;
+        out1[i + 3] = (float)xz[2 * (i + 3) + 1] * neg_scale * w3;
     }
 }
 
 // ---------------------------------------------------------------- 高速モード用単一バッチ FFT フィルタ
 // - 50% 重複 sqrt-Hann COLA・位相ジッタなし・最近傍 LUT
-// - 疎ケプストラム FFT（N=256 は len=16 から、N=512 は len=8 から開始し先頭 2 段を厳密スキップ！）
+// - x/y FFT を PIE s16 BFP FFT 化 + 疎ケプストラム FFT (h は fp32) + インプレース y
 template <int N>
 IRAM_ATTR void filter_batch_one_fast(const Fft<N> &fft,
                                      const float * __restrict in, const float * __restrict cep0, const float * __restrict cep1,
@@ -433,21 +664,28 @@ IRAM_ATTR void filter_batch_one_fast(const Fft<N> &fft,
     const auto &sc = sincos_lut();
     const auto &ex = exp_clamped_lut();
     const float *win = fft.win_sqrt;
-    const uint16_t *perm = fft.perm;
-    const uint16_t *inv_perm = fft.inv_perm;
+    const uint16_t *bitrev = fft.bitrev;
 
-    float x_re[N], x_im[N], h_re[N], h_im[N];
-    for (int i = 0; i < N; i++) {
-        int p = perm[i];
-        float w = win[p];
-        x_re[i] = in[p] * w;
-        x_im[i] = in[hop + p] * w;
+    float h_re[N], h_im[N];
+    alignas(16) int16_t xz[2 * N];
+
+    float x_peak = 0.0f;
+    for (int i = 0; i < N + hop; i += 4) {
+        float m0 = std::fmax(std::fabs(in[i + 0]), std::fabs(in[i + 1]));
+        float m1 = std::fmax(std::fabs(in[i + 2]), std::fabs(in[i + 3]));
+        x_peak = std::fmax(x_peak, std::fmax(m0, m1));
     }
-    fft_butterflies(fft, x_re, x_im);
+    float x_in_scale = (x_peak > 1e-12f) ? (x_peak / 26000.0f) : 1.0f;
+    float x_inv = (x_peak > 1e-12f) ? (26000.0f / x_peak) : 0.0f;
+    for (int i = 0; i < N; i++) {
+        int b = bitrev[i];
+        float wb = win[b] * x_inv;
+        xz[2 * i]     = fast_round_s16(in[b] * wb);
+        xz[2 * i + 1] = fast_round_s16(in[hop + b] * wb);
+    }
+    float xs = fft_s16_exec<N>(fft, xz, x_in_scale);
 
     if constexpr (N == 256) {
-        // noise ケプストラム: cep0 と cep1 は同一フレームで c[0] のみ異なる（厳密同形）場合、
-        // h_im=0 の実入力 FFT 1 回から exp/sincos を半減して厳密に両サブフレームを計算可能！
         bool same_shape = (cep0[1] == cep1[1] && cep0[2] == cep1[2] && cep0[3] == cep1[3]);
         if (same_shape) {
             for (int m = 0; m < 16; m++) {
@@ -471,23 +709,26 @@ IRAM_ATTR void filter_batch_one_fast(const Fft<N> &fft,
             fft_butterflies_from(fft, h_re, h_im, 16);
 
             float exp_dg = fast_expf(cep1[0] - cep0[0]);
-            float y_re[N], y_im[N];
+            float y_peak = 0.0f;
             {
                 float g0 = ex.fast(h_re[0]), g1 = g0 * exp_dg;
-                int p0 = inv_perm[0];
-                y_re[p0] = x_re[0] * g0;
-                y_im[p0] = -(x_im[0] * g1);
+                float a_re = (float)xz[0] * xs * g0;
+                float a_im = -((float)xz[1] * xs * g1);
+                h_re[0] = a_re; h_im[0] = a_im;
+                y_peak = std::fmax(y_peak, std::fmax(std::fabs(a_re), std::fabs(a_im)));
             }
             {
                 constexpr int H = N / 2;
                 float g0 = ex.fast(h_re[H]), g1 = g0 * exp_dg;
-                int pH = inv_perm[H];
-                y_re[pH] = x_re[H] * g0;
-                y_im[pH] = -(x_im[H] * g1);
+                float a_re = (float)xz[2 * H] * xs * g0;
+                float a_im = -((float)xz[2 * H + 1] * xs * g1);
+                h_re[H] = a_re; h_im[H] = a_im;
+                y_peak = std::fmax(y_peak, std::fmax(std::fabs(a_re), std::fabs(a_im)));
             }
             for (int k = 1; k < N / 2; k++) {
                 int m = N - k;
-                float ar = x_re[k], ai = x_im[k], br = x_re[m], bi = x_im[m];
+                float ar = (float)xz[2 * k] * xs, ai = (float)xz[2 * k + 1] * xs;
+                float br = (float)xz[2 * m] * xs, bi = (float)xz[2 * m + 1] * xs;
                 float g0 = ex.fast(h_re[k]);
                 float s0, c0;
                 sc.sincos_fast(h_im[k], &s0, &c0);
@@ -499,25 +740,33 @@ IRAM_ATTR void filter_batch_one_fast(const Fft<N> &fft,
 
                 float yr0 = r0 * c0 - i0 * s0, yi0 = r0 * s0 + i0 * c0;
                 float yr1 = r1 * c1 - i1 * s1, yi1 = r1 * s1 + i1 * c1;
-                int pk = inv_perm[k], pm = inv_perm[m];
-                y_re[pk] = yr0 - yi1;
-                y_im[pk] = -(yi0 + yr1);
-                y_re[pm] = yr0 + yi1;
-                y_im[pm] = -(yr1 - yi0);
+                float p_re = yr0 - yi1, p_im = -(yi0 + yr1);
+                float q_re = yr0 + yi1, q_im = -(yr1 - yi0);
+                h_re[k] = p_re; h_im[k] = p_im;
+                h_re[m] = q_re; h_im[m] = q_im;
+                y_peak = std::fmax(y_peak, std::fmax(std::fmax(std::fabs(p_re), std::fabs(p_im)),
+                                                     std::fmax(std::fabs(q_re), std::fabs(q_im))));
             }
-            fft_butterflies(fft, y_re, y_im);
-            const float pos_scale = 1.0f / (float)N;
-            const float neg_scale = -1.0f / (float)N;
+            float y_in_scale = (y_peak > 1e-12f) ? (y_peak / 26000.0f) : 1.0f;
+            float y_inv = (y_peak > 1e-12f) ? (26000.0f / y_peak) : 0.0f;
+            for (int i = 0; i < N; i++) {
+                int b = bitrev[i];
+                xz[2 * i]     = fast_round_s16(h_re[b] * y_inv);
+                xz[2 * i + 1] = fast_round_s16(h_im[b] * y_inv);
+            }
+            float ys = fft_s16_exec<N>(fft, xz, y_in_scale);
+            const float pos_scale = ys / (float)N;
+            const float neg_scale = -pos_scale;
             for (int i = 0; i < N; i += 4) {
                 float w0 = win[i + 0], w1 = win[i + 1], w2 = win[i + 2], w3 = win[i + 3];
-                out0[i + 0] = y_re[i + 0] * pos_scale * w0;
-                out0[i + 1] = y_re[i + 1] * pos_scale * w1;
-                out0[i + 2] = y_re[i + 2] * pos_scale * w2;
-                out0[i + 3] = y_re[i + 3] * pos_scale * w3;
-                out1[i + 0] = y_im[i + 0] * neg_scale * w0;
-                out1[i + 1] = y_im[i + 1] * neg_scale * w1;
-                out1[i + 2] = y_im[i + 2] * neg_scale * w2;
-                out1[i + 3] = y_im[i + 3] * neg_scale * w3;
+                out0[i + 0] = (float)xz[2 * (i + 0)]     * pos_scale * w0;
+                out0[i + 1] = (float)xz[2 * (i + 1)]     * pos_scale * w1;
+                out0[i + 2] = (float)xz[2 * (i + 2)]     * pos_scale * w2;
+                out0[i + 3] = (float)xz[2 * (i + 3)]     * pos_scale * w3;
+                out1[i + 0] = (float)xz[2 * (i + 0) + 1] * neg_scale * w0;
+                out1[i + 1] = (float)xz[2 * (i + 1) + 1] * neg_scale * w1;
+                out1[i + 2] = (float)xz[2 * (i + 2) + 1] * neg_scale * w2;
+                out1[i + 3] = (float)xz[2 * (i + 3) + 1] * neg_scale * w3;
             }
             return;
         }
@@ -565,8 +814,8 @@ IRAM_ATTR void filter_batch_one_fast(const Fft<N> &fft,
                 hr[6] = ar - ci;  hi[6] = ai + cr;
                 hr[7] = ar - r1i; hi[7] = ai + r1r;
             } else if (low6 >= 64 - ANTI) {
-                int p = 448 + low6;
-                float br = cep0[p], bi = cep1[p];
+                int idx = CAUSAL + (low6 - (64 - ANTI));
+                float br = cep0[idx], bi = cep1[idx];
                 float r3r = (br - bi) * SQRT1_2;
                 float r3i = (br + bi) * SQRT1_2;
                 hr[0] = ar + br;  hi[0] = ai + bi;
@@ -587,24 +836,26 @@ IRAM_ATTR void filter_batch_one_fast(const Fft<N> &fft,
         fft_butterflies_from(fft, h_re, h_im, 8);
     }
 
-    float y_re[N], y_im[N];
-    // k = 0 (DC) と k = N/2 (Nyquist) は実数のみなのでループ外で処理
+    float y_peak = 0.0f;
     {
         float g0 = ex.fast(h_re[0]), g1 = ex.fast(h_im[0]);
-        int p0 = inv_perm[0];
-        y_re[p0] = x_re[0] * g0;
-        y_im[p0] = -(x_im[0] * g1);
+        float a_re = (float)xz[0] * xs * g0;
+        float a_im = -((float)xz[1] * xs * g1);
+        h_re[0] = a_re; h_im[0] = a_im;
+        y_peak = std::fmax(y_peak, std::fmax(std::fabs(a_re), std::fabs(a_im)));
     }
     {
         constexpr int H = N / 2;
         float g0 = ex.fast(h_re[H]), g1 = ex.fast(h_im[H]);
-        int pH = inv_perm[H];
-        y_re[pH] = x_re[H] * g0;
-        y_im[pH] = -(x_im[H] * g1);
+        float a_re = (float)xz[2 * H] * xs * g0;
+        float a_im = -((float)xz[2 * H + 1] * xs * g1);
+        h_re[H] = a_re; h_im[H] = a_im;
+        y_peak = std::fmax(y_peak, std::fmax(std::fabs(a_re), std::fabs(a_im)));
     }
     for (int k = 1; k < N / 2; k++) {
         int m = N - k;
-        float ar = x_re[k], ai = x_im[k], br = x_re[m], bi = x_im[m];
+        float ar = (float)xz[2 * k] * xs, ai = (float)xz[2 * k + 1] * xs;
+        float br = (float)xz[2 * m] * xs, bi = (float)xz[2 * m + 1] * xs;
         float cr = h_re[k], ci = h_im[k], dr = h_re[m], di = h_im[m];
 
         float g0 = ex.fast(0.5f * (cr + dr));
@@ -623,27 +874,34 @@ IRAM_ATTR void filter_batch_one_fast(const Fft<N> &fft,
 
         float yr0 = r0 * c0 - i0 * s0, yi0 = r0 * s0 + i0 * c0;
         float yr1 = r1 * c1 - i1 * s1, yi1 = r1 * s1 + i1 * c1;
-        int pk = inv_perm[k];
-        int pm = inv_perm[m];
-        y_re[pk] = yr0 - yi1;
-        y_im[pk] = -(yi0 + yr1);
-        y_re[pm] = yr0 + yi1;
-        y_im[pm] = -(yr1 - yi0);
+        float p_re = yr0 - yi1, p_im = -(yi0 + yr1);
+        float q_re = yr0 + yi1, q_im = -(yr1 - yi0);
+        h_re[k] = p_re; h_im[k] = p_im;
+        h_re[m] = q_re; h_im[m] = q_im;
+        y_peak = std::fmax(y_peak, std::fmax(std::fmax(std::fabs(p_re), std::fabs(p_im)),
+                                             std::fmax(std::fabs(q_re), std::fabs(q_im))));
     }
-    fft_butterflies(fft, y_re, y_im);
+    float y_in_scale = (y_peak > 1e-12f) ? (y_peak / 26000.0f) : 1.0f;
+    float y_inv = (y_peak > 1e-12f) ? (26000.0f / y_peak) : 0.0f;
+    for (int i = 0; i < N; i++) {
+        int b = bitrev[i];
+        xz[2 * i]     = fast_round_s16(h_re[b] * y_inv);
+        xz[2 * i + 1] = fast_round_s16(h_im[b] * y_inv);
+    }
+    float ys = fft_s16_exec<N>(fft, xz, y_in_scale);
 
-    const float pos_scale = 1.0f / (float)N;
-    const float neg_scale = -1.0f / (float)N;
+    const float pos_scale = ys / (float)N;
+    const float neg_scale = -pos_scale;
     for (int i = 0; i < N; i += 4) {
         float w0 = win[i + 0], w1 = win[i + 1], w2 = win[i + 2], w3 = win[i + 3];
-        out0[i + 0] = y_re[i + 0] * pos_scale * w0;
-        out0[i + 1] = y_re[i + 1] * pos_scale * w1;
-        out0[i + 2] = y_re[i + 2] * pos_scale * w2;
-        out0[i + 3] = y_re[i + 3] * pos_scale * w3;
-        out1[i + 0] = y_im[i + 0] * neg_scale * w0;
-        out1[i + 1] = y_im[i + 1] * neg_scale * w1;
-        out1[i + 2] = y_im[i + 2] * neg_scale * w2;
-        out1[i + 3] = y_im[i + 3] * neg_scale * w3;
+        out0[i + 0] = (float)xz[2 * (i + 0)]     * pos_scale * w0;
+        out0[i + 1] = (float)xz[2 * (i + 1)]     * pos_scale * w1;
+        out0[i + 2] = (float)xz[2 * (i + 2)]     * pos_scale * w2;
+        out0[i + 3] = (float)xz[2 * (i + 3)]     * pos_scale * w3;
+        out1[i + 0] = (float)xz[2 * (i + 0) + 1] * neg_scale * w0;
+        out1[i + 1] = (float)xz[2 * (i + 1) + 1] * neg_scale * w1;
+        out1[i + 2] = (float)xz[2 * (i + 2) + 1] * neg_scale * w2;
+        out1[i + 3] = (float)xz[2 * (i + 3) + 1] * neg_scale * w3;
     }
 }
 
@@ -738,9 +996,9 @@ IRAM_ATTR int ola_group_sram(const float * __restrict win2,
 }
 
 template <int N> struct Filter {
+    static constexpr int CEP_LEN = (N == 512) ? (CAUSAL + ANTI) : NOISE_CEP;
     const Fft<N> &fft;
     float source[N + BLOCK * HOP + N], sum[N] = {}, weight[N] = {};
-    float cep_par[PAR_BATCHES * 2][N];
     float out_par[PAR_BATCHES * 2][N];
     float padded[N + WAYS * (N / 4)];
     int held = N / 2, skip = N / 2;
@@ -750,8 +1008,9 @@ template <int N> struct Filter {
         std::fill(source, source + held, 0.f);
     }
 
-    template <class FillRange>
-    int push(const float *in, int n, bool end, float *out, bool use_parallel, FillRange fill_range) {
+    template <class FillOne>
+    int push(const float *in, int n, bool end, float *out, bool use_parallel,
+             const float (*phase_base)[BINS], FillOne fill_one) {
         constexpr int hop = N / 4;
         std::memcpy(source + held, in, n * sizeof(float));
         held += n;
@@ -764,7 +1023,7 @@ template <int N> struct Filter {
             int g_subs = g_end - g;
             int n_batches = (g_subs + 1) / 2;
 
-            const float (*phases)[BINS] = fill_range(at + g, at + g_end, g, cep_par);
+            const float (*phases)[BINS] = phase_base ? &phase_base[g] : nullptr;
 
             // 末尾の奇数バッチのみ padded を事前構築（スタック節約）
             bool has_odd_tail = (g_subs & 1) != 0;
@@ -776,15 +1035,18 @@ template <int N> struct Filter {
             }
 
             auto run_batches = [&](int b0, int b1) {
+                float c0[CEP_LEN], c1[CEP_LEN];
                 for (int bi = b0; bi < b1; bi++) {
                     int a = g + bi * 2;
+                    int64_t s0 = at + a;
+                    fill_one(s0, c0);
+                    if (bi * 2 + 1 < g_subs) fill_one(s0 + 1, c1);
+                    else std::memset(c1, 0, sizeof(c1));
                     bool is_odd_last = has_odd_tail && (bi == n_batches - 1);
                     const float *from = is_odd_last ? padded : (source + a * hop);
                     const float *p0 = phases ? phases[bi * 2] : nullptr;
                     const float *p1 = (phases && bi * 2 + 1 < g_subs) ? phases[bi * 2 + 1] : nullptr;
-                    filter_batch_one(fft, from,
-                                     cep_par[bi * 2], cep_par[bi * 2 + 1],
-                                     p0, p1,
+                    filter_batch_one(fft, from, c0, c1, p0, p1,
                                      out_par[bi * 2], out_par[bi * 2 + 1]);
                 }
             };
@@ -805,8 +1067,8 @@ template <int N> struct Filter {
         return made;
     }
 
-    template <class FillRange>
-    int push_fast(const float *in, int n, bool end, float *out, bool use_parallel, FillRange fill_range) {
+    template <class FillOne>
+    int push_fast(const float *in, int n, bool end, float *out, bool use_parallel, FillOne fill_one) {
         constexpr int hop = N / 2;
         std::memcpy(source + held, in, n * sizeof(float));
         held += n;
@@ -819,8 +1081,6 @@ template <int N> struct Filter {
             int g_subs = g_end - g;
             int n_batches = (g_subs + 1) / 2;
 
-            fill_range(at + g, at + g_end, g, cep_par);
-
             bool has_odd_tail = (g_subs & 1) != 0;
             if (has_odd_tail) {
                 int last_a = g + (n_batches - 1) * 2;
@@ -830,12 +1090,16 @@ template <int N> struct Filter {
             }
 
             auto run_batches = [&](int b0, int b1) {
+                float c0[CEP_LEN], c1[CEP_LEN];
                 for (int bi = b0; bi < b1; bi++) {
                     int a = g + bi * 2;
+                    int64_t s0 = at + a;
+                    fill_one(s0, c0);
+                    if (bi * 2 + 1 < g_subs) fill_one(s0 + 1, c1);
+                    else std::memset(c1, 0, sizeof(c1));
                     bool is_odd_last = has_odd_tail && (bi == n_batches - 1);
                     const float *from = is_odd_last ? padded : (source + a * hop);
-                    filter_batch_one_fast(fft, from,
-                                          cep_par[bi * 2], cep_par[bi * 2 + 1],
+                    filter_batch_one_fast(fft, from, c0, c1,
                                           out_par[bi * 2], out_par[bi * 2 + 1]);
                 }
             };
@@ -857,7 +1121,18 @@ template <int N> struct Filter {
     }
 };
 
-inline float lifter(int i) { return i ? 1.f / (1.f + i / 4.f) : 2.f; }
+// 事前計算済リフタテーブル (fdiv 排除)
+struct LifterTable {
+    float tab[CAUSAL];
+    LifterTable() {
+        tab[0] = 2.0f;
+        for (int i = 1; i < CAUSAL; i++) tab[i] = 1.0f / (1.0f + i / 4.0f);
+    }
+};
+inline const float *lifter_tab() {
+    static const LifterTable lt;
+    return lt.tab;
+}
 
 // 単精度パルス列生成（IRAM 配置・double 排除・等比漸化式 amp & harmonics でサンプル毎 fdiv/fsqrt 全廃）
 // 閉形式の等比和で pulses のフレーム間位相オフセットを O(frames) 事前計算（2 コア並列分割用）
@@ -999,69 +1274,40 @@ struct Vocoder {
         std::memmove(white[0], white[count], (PHASE_WIDTH - 1) * BINS * sizeof(float));
     }
 
-    const float (*harmonic_filter(int64_t a, int64_t b, int g_rel, float (*cep)[512]))[BINS] {
-        int n = (int)(b - a);
-        for (int j = 0; j < n; j++) {
-            int sub = (int)std::min<int64_t>(a + j, 2 * frames - 1), next = std::min((sub + 1) / 2, frames - 1);
-            const float *p = harmonic + (size_t)(sub / 2) * HARMONIC;
-            const float *q = harmonic + (size_t)next * HARMONIC;
-            float *c = cep[j];
-            std::memset(c, 0, 512 * sizeof(float));
-            for (int i = 0; i < CAUSAL; i++) c[i] = 0.5f * (p[i] + q[i]) * lifter(i);
-            for (int i = 1; i <= ANTI; i++) c[512 - i] = 0.5f * (p[CAUSAL + i - 1] + q[CAUSAL + i - 1]) * lifter(i);
-            c[0] += p[CAUSAL + ANTI + sub % 2];
-        }
-        if (n & 1) std::memset(cep[n], 0, 512 * sizeof(float));
-        return (depth > 0) ? &phase_block[g_rel] : nullptr;
+    inline void harmonic_one(int64_t s, float * __restrict c) const {
+        const float *lt = lifter_tab();
+        int sub = (int)std::min<int64_t>(s, 2 * frames - 1), next = std::min((sub + 1) / 2, frames - 1);
+        const float *p = harmonic + (size_t)(sub / 2) * HARMONIC;
+        const float *q = harmonic + (size_t)next * HARMONIC;
+        for (int i = 0; i < CAUSAL; i++) c[i] = 0.5f * (p[i] + q[i]) * lt[i];
+        for (int i = 1; i <= ANTI; i++) c[CAUSAL + ANTI - i] = 0.5f * (p[CAUSAL + i - 1] + q[CAUSAL + i - 1]) * lt[i];
+        c[0] += p[CAUSAL + ANTI + (sub & 1)];
     }
 
-    const float (*noise_filter(int64_t a, int64_t b, int /*g_rel*/, float (*cep)[256]))[BINS] {
-        int n = (int)(b - a);
-        for (int j = 0; j < n; j++) {
-            int sub = (int)std::min<int64_t>(a + j, 4 * frames - 1);
-            const float *p = noise + (size_t)(sub / 4) * NOISE;
-            float *c = cep[j];
-            std::memset(c, 0, 256 * sizeof(float));
-            for (int i = 0; i < NOISE_CEP; i++) c[i] = p[i] * lifter(i);
-            c[0] += p[NOISE_CEP + sub % 4];
-        }
-        if (n & 1) std::memset(cep[n], 0, 256 * sizeof(float));
-        return nullptr;
+    inline void noise_one(int64_t s, float * __restrict c) const {
+        const float *lt = lifter_tab();
+        int sub = (int)std::min<int64_t>(s, 4 * frames - 1);
+        const float *p = noise + (size_t)(sub / 4) * NOISE;
+        for (int i = 0; i < NOISE_CEP; i++) c[i] = p[i] * lt[i];
+        c[0] += p[NOISE_CEP + (sub & 3)];
     }
 
-    const float (*harmonic_filter_fast(int64_t a, int64_t b, int /*g_rel*/, float (*cep)[512]))[BINS] {
-        int n = (int)(b - a);
-        for (int j = 0; j < n; j++) {
-            int f = (int)std::min<int64_t>(a + j, frames - 1);
-            const float *p = harmonic + (size_t)f * HARMONIC;
-            float *c = cep[j];
-            for (int i = 0; i < CAUSAL; i++) c[i] = p[i] * lifter(i);
-            for (int i = 1; i <= ANTI; i++) c[512 - i] = p[CAUSAL + i - 1] * lifter(i);
-            c[0] += 0.5f * (p[CAUSAL + ANTI] + p[CAUSAL + ANTI + 1]);
-        }
-        if (n & 1) {
-            float *c = cep[n];
-            for (int i = 0; i < CAUSAL; i++) c[i] = 0.f;
-            for (int i = 1; i <= ANTI; i++) c[512 - i] = 0.f;
-        }
-        return nullptr;
+    inline void harmonic_one_fast(int64_t s, float * __restrict c) const {
+        const float *lt = lifter_tab();
+        int f = (int)std::min<int64_t>(s, frames - 1);
+        const float *p = harmonic + (size_t)f * HARMONIC;
+        for (int i = 0; i < CAUSAL; i++) c[i] = p[i] * lt[i];
+        for (int i = 1; i <= ANTI; i++) c[CAUSAL + ANTI - i] = p[CAUSAL + i - 1] * lt[i];
+        c[0] += 0.5f * (p[CAUSAL + ANTI] + p[CAUSAL + ANTI + 1]);
     }
 
-    const float (*noise_filter_fast(int64_t a, int64_t b, int /*g_rel*/, float (*cep)[256]))[BINS] {
-        int n = (int)(b - a);
-        for (int j = 0; j < n; j++) {
-            int sub = (int)std::min<int64_t>(a + j, 2 * frames - 1);
-            const float *p = noise + (size_t)(sub / 2) * NOISE;
-            float *c = cep[j];
-            for (int i = 0; i < NOISE_CEP; i++) c[i] = p[i] * lifter(i);
-            int gi = (sub & 1) * 2;
-            c[0] += 0.5f * (p[NOISE_CEP + gi] + p[NOISE_CEP + gi + 1]);
-        }
-        if (n & 1) {
-            float *c = cep[n];
-            for (int i = 0; i < NOISE_CEP; i++) c[i] = 0.f;
-        }
-        return nullptr;
+    inline void noise_one_fast(int64_t s, float * __restrict c) const {
+        const float *lt = lifter_tab();
+        int sub = (int)std::min<int64_t>(s, 2 * frames - 1);
+        const float *p = noise + (size_t)(sub / 2) * NOISE;
+        for (int i = 0; i < NOISE_CEP; i++) c[i] = p[i] * lt[i];
+        int gi = (sub & 1) * 2;
+        c[0] += 0.5f * (p[NOISE_CEP + gi] + p[NOISE_CEP + gi + 1]);
     }
 
     void run(const float *f0, const Sink &sink, bool fast_mode) {
@@ -1109,17 +1355,16 @@ struct Vocoder {
 
             int made1 = 0, made0 = 0;
             if (fast_mode) {
-                // 高速モード: 50% 重複 sqrt-Hann COLA（FFT・OLA 半減）
                 made1 = breath.push_fast(source_n, n, is_end, ready[1] + held[1], true,
-                                         [&](int64_t x, int64_t y, int g_rel, float (*c)[256]) { return noise_filter_fast(x, y, g_rel, c); });
+                                         [&](int64_t s, float *c) { noise_one_fast(s, c); });
                 made0 = voiced.push_fast(source_v, n, is_end, ready[0] + held[0], true,
-                                         [&](int64_t x, int64_t y, int g_rel, float (*c)[512]) { return harmonic_filter_fast(x, y, g_rel, c); });
+                                         [&](int64_t s, float *c) { harmonic_one_fast(s, c); });
             } else {
-                // 通常モード: 75% 重複 Hann（公式と完全一致）
-                made1 = breath.push(source_n, n, is_end, ready[1] + held[1], true,
-                                    [&](int64_t x, int64_t y, int g_rel, float (*c)[256]) { return noise_filter(x, y, g_rel, c); });
+                made1 = breath.push(source_n, n, is_end, ready[1] + held[1], true, nullptr,
+                                    [&](int64_t s, float *c) { noise_one(s, c); });
                 made0 = voiced.push(source_v, n, is_end, ready[0] + held[0], true,
-                                    [&](int64_t x, int64_t y, int g_rel, float (*c)[512]) { return harmonic_filter(x, y, g_rel, c); });
+                                    (depth > 0.f) ? phase_block : nullptr,
+                                    [&](int64_t s, float *c) { harmonic_one(s, c); });
             }
 
             held[0] += made0;

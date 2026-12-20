@@ -387,6 +387,55 @@ void gemm_s8_16_mf_c(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16
     }
 }
 
+static inline int16_t sat_s16(int32_t v) {
+    return (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+}
+
+void fft_s16_stage_c(int16_t *z, const int16_t *tw, int N, int len, int shift) {
+    const int step = len * 2;
+    for (int i = 0; i < N; i += step) {
+        int16_t *pa = z + i * 2;
+        int16_t *pb = z + (i + len) * 2;
+        for (int k = 0; k < len; k++) {
+            int32_t ar = pa[2 * k], ai = pa[2 * k + 1];
+            int32_t br = pb[2 * k], bi = pb[2 * k + 1];
+            int32_t wr = tw[2 * k], wi = tw[2 * k + 1];
+            int32_t tr = (br * wr - bi * wi) >> 15;
+            int32_t ti = (br * wi + bi * wr) >> 15;
+            if (shift) {
+                ar = (ar * 16384) >> 15;
+                ai = (ai * 16384) >> 15;
+            }
+            pa[2 * k]     = sat_s16(ar + tr);
+            pa[2 * k + 1] = sat_s16(ai + ti);
+            pb[2 * k]     = sat_s16(ar - tr);
+            pb[2 * k + 1] = sat_s16(ai - ti);
+        }
+    }
+}
+
+int max_abs_s16_c(const int16_t *z, int n_elems) {
+    int m = 0;
+    for (int i = 0; i < n_elems; i++) {
+        int v = z[i] < 0 ? -(int)z[i] : (int)z[i];
+        if (v > m) m = v;
+    }
+    return m;
+}
+
+int fft_s16_all_c(int16_t *z, const int16_t *tw_q15, const int16_t *tw_q14, int N, int init_ma) {
+    int ma = init_ma;
+    int total_shift = 0;
+    for (int len = 4; len < N; len *= 2) {
+        int sh = (ma >= 12500) ? 1 : 0;
+        total_shift += sh;
+        const int16_t *tw = (sh ? tw_q14 : tw_q15) + (len - 4) * 2;
+        fft_s16_stage_c(z, tw, N, len, sh);
+        if (len * 2 < N) ma = max_abs_s16_c(z, 2 * N);
+    }
+    return total_shift;
+}
+
 namespace {
 bool g_pie_enabled = false;
 
@@ -510,6 +559,15 @@ extern "C" void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, in
 extern "C" void pie_gemm_s8_16_mf(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out) {
     gemm_s8_16_mf_c(x_q_base, w_blk, k_chunks16, n_frames, acc_out);
 }
+extern "C" void pie_fft_s16_stage(int16_t *z, const int16_t *tw, int N, int len, int shift) {
+    fft_s16_stage_c(z, tw, N, len, shift);
+}
+extern "C" int pie_fft_s16_all(int16_t *z, const int16_t *tw_q15, const int16_t *tw_q14, int N, int init_ma) {
+    return fft_s16_all_c(z, tw_q15, tw_q14, N, init_ma);
+}
+extern "C" int pie_max_abs_s16(const int16_t *z, int n_elems) {
+    return max_abs_s16_c(z, n_elems);
+}
 #endif
 
 bool pie_self_test(bool verbose) {
@@ -618,6 +676,76 @@ bool pie_self_test(bool verbose) {
         }
     }
 
+    // PIE s16 FFT ステージ + max_abs セルフテスト (shift=0, 1)
+    if (ok) {
+        alignas(16) int16_t z_ref[64], z_got[64], tw[32];
+        for (int sh = 0; sh <= 1 && ok; sh++) {
+            for (int i = 0; i < 64; i++) z_ref[i] = z_got[i] = (int16_t)((int)next_s8() * 80);
+            int scale_tw = sh ? 16384 : 32767;
+            for (int k = 0; k < 16; k++) {
+                float ang = -6.2831853f * (float)k / 32.0f;
+                tw[2 * k]     = (int16_t)std::lround(std::cos(ang) * scale_tw);
+                tw[2 * k + 1] = (int16_t)std::lround(std::sin(ang) * scale_tw);
+            }
+            int ma_ref = max_abs_s16_c(z_ref, 64);
+            int ma_got = pie_max_abs_s16(z_got, 64);
+            if (ma_ref != ma_got) {
+                if (verbose) std::printf("[PIE] FAIL max_abs_s16 ref=%d got=%d\n", ma_ref, ma_got);
+                ok = false;
+                break;
+            }
+            fft_s16_stage_c(z_ref, tw, 32, 16, sh);
+            pie_fft_s16_stage(z_got, tw, 32, 16, sh);
+            int max_diff = 0;
+            for (int i = 0; i < 64; i++) {
+                int d = std::abs((int)z_ref[i] - (int)z_got[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            if (verbose) std::printf("[PIE] fft_s16_stage sh=%d max_diff=%d\n", sh, max_diff);
+            if (max_diff > 1) {
+                if (verbose) {
+                    for (int i = 0; i < 16; i++)
+                        std::printf("  [%d] ref=%d got=%d\n", i, (int)z_ref[i], (int)z_got[i]);
+                }
+                ok = false;
+            }
+        }
+        // pie_fft_s16_all (N=256 全ステージ融合) ビット一致検証
+        if (ok) {
+            constexpr int TN = 256;
+            auto *zr = static_cast<int16_t *>(alloc_aligned(2 * TN * sizeof(int16_t), true));
+            auto *zg = static_cast<int16_t *>(alloc_aligned(2 * TN * sizeof(int16_t), true));
+            auto *tq15 = static_cast<int16_t *>(alloc_aligned((TN - 4) * 2 * sizeof(int16_t), true));
+            auto *tq14 = static_cast<int16_t *>(alloc_aligned((TN - 4) * 2 * sizeof(int16_t), true));
+            if (!zr || !zg || !tq15 || !tq14) {
+                ok = false;
+            } else {
+                for (int i = 0; i < 2 * TN; i++) zr[i] = zg[i] = (int16_t)((int)next_s8() * 140);
+                for (int len = 4; len < TN; len *= 2) {
+                    int off = (len - 4) * 2;
+                    for (int k = 0; k < len; k++) {
+                        float ang = -6.283185307179586f * (float)k / (float)(len * 2);
+                        tq15[off + 2 * k]     = (int16_t)std::lround(std::cos(ang) * 32767.0f);
+                        tq15[off + 2 * k + 1] = (int16_t)std::lround(std::sin(ang) * 32767.0f);
+                        tq14[off + 2 * k]     = (int16_t)std::lround(std::cos(ang) * 16384.0f);
+                        tq14[off + 2 * k + 1] = (int16_t)std::lround(std::sin(ang) * 16384.0f);
+                    }
+                }
+                int init_ma = max_abs_s16_c(zr, 2 * TN);
+                int sh_r = fft_s16_all_c(zr, tq15, tq14, TN, init_ma);
+                int sh_g = pie_fft_s16_all(zg, tq15, tq14, TN, init_ma);
+                int md = 0;
+                for (int i = 0; i < 2 * TN; i++) {
+                    int d = std::abs((int)zr[i] - (int)zg[i]);
+                    if (d > md) md = d;
+                }
+                if (verbose) std::printf("[PIE] fft_s16_all N=%d sh=%d/%d max_diff=%d\n", TN, sh_r, sh_g, md);
+                if (sh_r != sh_g || md > 0) ok = false;
+            }
+            free_aligned(zr); free_aligned(zg); free_aligned(tq15); free_aligned(tq14);
+        }
+    }
+
     free_aligned(w);
     g_pie_enabled = ok;
     if (verbose) std::printf("[PIE] self-test: %s\n", ok ? "PASS (PIE enabled)" : "FAIL (fallback to C)");
@@ -636,7 +764,7 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
     const bool use_pie = g_pie_enabled;
     const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
 
-    // 小 T (yomi / enc) では 1 コア memcpy を避け、さらに出力チャネル方向 (N) に 2 分割して
+    // 小 T (yomi / enc) では 1 コア memcpy を避け、出力チャネル方向 (N) に 2 分割して
     // 各コアが重みの半分のみを PSRAM から読み込む（PSRAM 帯域 2× 削減 + L2 競合解消）
     int max_tile_blocks = std::min(n_blocks, 64);
     bool use_staging = (staging_buf != nullptr && staging_bytes >= block_bytes && T > 48);
@@ -666,6 +794,56 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
         if (use_asym) std::memcpy(rs_sram, w_row_sum + tile_o0, (size_t)tile_n * sizeof(float));
         if (bias) std::memcpy(bp_sram, bias + tile_o0, (size_t)tile_n * sizeof(float));
         else std::memset(bp_sram, 0, (size_t)tile_n * sizeof(float));
+
+        // 小 T (yomi encoder 等): 出力チャネル方向 (N) 2 分割 + 内部 SRAM 連続バッファ出力
+        constexpr int SRAM_OUT_MAX = 2048;  // 8 KB/core
+        int mid_b = ((nb_cnt / 2) + 1) & ~1;
+        if (mid_b >= nb_cnt) mid_b = nb_cnt / 2;
+        int max_half_cols = std::max(mid_b, nb_cnt - mid_b) * 16;
+        const bool use_sram_nsplit = (T <= 24 && nb_cnt >= 8 && g_num_threads > 1 && !use_staging &&
+                                      T * max_half_cols <= SRAM_OUT_MAX);
+        if (use_sram_nsplit) {
+            auto run_n_half = [&](int b0, int b1) {
+                const int o_off = b0 * 16;
+                const int h_cols = std::min((b1 - b0) * 16, tile_n - o_off);
+                alignas(16) float out_sram[SRAM_OUT_MAX];
+                alignas(16) int32_t acc_mf[24 * 16];
+                for (int bi = b0; bi < b1; bi++) {
+                    const int loc_o = bi * 16;
+                    const int rel_o = loc_o - o_off;
+                    const int sub_n = std::min(16, h_cols - rel_o);
+                    const int8_t *w_blk = w_base + (size_t)bi * block_bytes;
+                    if (use_pie) pie_gemm_s8_16_mf(x_q, w_blk, k_chunks, T, acc_mf);
+                    else gemm_s8_16_mf_c(x_q, w_blk, k_chunks, T, acc_mf);
+
+                    const float *ws_p = ws_sram + loc_o;
+                    const float *rs_p = rs_sram + loc_o;
+                    const float *bp_p = bp_sram + loc_o;
+                    for (int t = 0; t < T; t++) {
+                        float *dst_s = out_sram + (size_t)t * h_cols + rel_o;
+                        if (use_asym) dequant_asym_bias_n(acc_mf + (size_t)t * 16, ws_p, rs_p, bp_p, x_scale[t], x_mid[t], sub_n, dst_s);
+                        else dequant_sym_bias_n(acc_mf + (size_t)t * 16, ws_p, bp_p, x_scale[t], sub_n, dst_s);
+                    }
+                }
+                for (int t = 0; t < T; t++) {
+                    const float *src_s = out_sram + (size_t)t * h_cols;
+                    float *dst = out + (size_t)t * out_stride + tile_o0 + o_off;
+                    if (add_to_out) {
+                        int c = 0;
+                        for (; c + 4 <= h_cols; c += 4) {
+                            dst[c + 0] += src_s[c + 0]; dst[c + 1] += src_s[c + 1];
+                            dst[c + 2] += src_s[c + 2]; dst[c + 3] += src_s[c + 3];
+                        }
+                        for (; c < h_cols; c++) dst[c] += src_s[c];
+                    } else {
+                        std::memcpy(dst, src_s, (size_t)h_cols * sizeof(float));
+                    }
+                }
+            };
+            parallel_pair([&]() { run_n_half(0, mid_b); },
+                          [&]() { run_n_half(mid_b, nb_cnt); });
+            continue;
+        }
 
         // 1 フレームあたり連続複数ブロックを PSRAM バースト書込みする multi-block PIE
         const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));

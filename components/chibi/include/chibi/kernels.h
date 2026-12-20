@@ -39,11 +39,17 @@ float quantize_row_asym_s8(const float *x, int k, int k_pad, int8_t *q, float *o
 void gemv_s8_16_c(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16);
 void gemv_s8_16_multi_c(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out);
 void gemm_s8_16_mf_c(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out);
+void fft_s16_stage_c(int16_t *z, const int16_t *tw, int N, int len, int shift);
+int  fft_s16_all_c(int16_t *z, const int16_t *tw_q15, const int16_t *tw_q14, int N, int init_ma);
+int  max_abs_s16_c(const int16_t *z, int n_elems);
 
 extern "C" {
 void pie_gemv_s8_16(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16);
 void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out);
 void pie_gemm_s8_16_mf(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out);
+void pie_fft_s16_stage(int16_t *z, const int16_t *tw, int N, int len, int shift);
+int  pie_fft_s16_all(int16_t *z, const int16_t *tw_q15, const int16_t *tw_q14, int N, int init_ma);
+int  pie_max_abs_s16(const int16_t *z, int n_elems);
 }
 
 bool pie_self_test(bool verbose = false);

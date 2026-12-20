@@ -229,3 +229,279 @@ pie_gemm_s8_16_mf:
 .Lmf_exit:
     ret
     .size   pie_gemm_s8_16_mf, .-pie_gemm_s8_16_mf
+
+/* 16-bit 複素 Radix-2 FFT ステージ (len >= 4, 4 複素バタフライ同時 PIE SIMD):
+ *   a0: int16_t *z         (16B aligned, 2*N int16 = interleaved [re0,im0,re1,im1,...])
+ *   a1: const int16_t *tw  (16B aligned, 2*len int16: shift=0 なら Q15, shift=1 なら Q14)
+ *   a2: int N              (256 or 512)
+ *   a3: int len            (4, 8, 16, 32, 64, 128, 256; multiple of 4)
+ *   a4: int shift          (0: 無シフト, 1: a を >> 1 してオーバーフロー防止)
+ *   使用レジスタ: q0, q1, q2, q4, q5, q6, q7 (q3 不使用, esp.lp.setup 不使用)
+ */
+    .section .data, "aw", @progbits
+    .balign 16
+.Lpie_half_s16:
+    .hword 16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384
+    .balign 16
+.Lpie_zero_s16:
+    .hword 0, 0, 0, 0, 0, 0, 0, 0
+
+    .section .iram1.pie_fft_s16_stage, "ax", @progbits
+    .option norvc
+    .global pie_fft_s16_stage
+    .type   pie_fft_s16_stage, @function
+    .balign 4
+pie_fft_s16_stage:
+    mv      t2, a1                      # t2 = tw_base
+    slli    t3, a3, 2                   # t3 = len * 4 bytes (half-group stride)
+    slli    t4, a2, 2                   # t4 = N * 4 bytes
+    add     t4, a0, t4                  # t4 = z_end
+    srli    t5, a3, 2                   # t5 = len / 4 (vector count per group)
+    li      a2, 15
+    esp.movx.w.sar  a2                  # SAR = 15 (Q15 / Q14>>1)
+
+    bnez    a4, .Lfft_sh_setup
+
+.Lfft_ns_grp:
+    add     a5, a0, t3                  # a5 = ptr_b = ptr_a + len*4
+    mv      a1, t2                      # a1 = ptr_tw = tw_base
+    mv      t6, t5                      # t6 = cnt = len / 4
+.Lfft_ns_vec:
+    esp.vld.128.ip  q0, a0, 0
+    esp.vld.128.ip  q1, a5, 0
+    esp.vld.128.ip  q2, a1, 16
+    esp.cmul.s16    q4, q1, q2, 0
+    esp.cmul.s16    q4, q1, q2, 1
+    esp.vadd.s16    q5, q0, q4
+    esp.vsub.s16    q6, q0, q4
+    esp.vst.128.ip  q5, a0, 16
+    esp.vst.128.ip  q6, a5, 16
+    addi    t6, t6, -1
+    bnez    t6, .Lfft_ns_vec
+
+    mv      a0, a5                      # next group starts at end of ptr_b
+    bltu    a0, t4, .Lfft_ns_grp
+    fence
+    ret
+
+.Lfft_sh_setup:
+    la      a2, .Lpie_half_s16
+    esp.vld.128.ip  q7, a2, 0           # q7 = {16384, ..., 16384}
+.Lfft_sh_grp:
+    add     a5, a0, t3
+    mv      a1, t2
+    mv      t6, t5
+.Lfft_sh_vec:
+    esp.vld.128.ip  q0, a0, 0
+    esp.vld.128.ip  q1, a5, 0
+    esp.vld.128.ip  q2, a1, 16
+    esp.cmul.s16    q4, q1, q2, 0
+    esp.cmul.s16    q4, q1, q2, 1
+    esp.vmul.s16    q0, q0, q7          # a = (a * 16384) >> 15
+    esp.vadd.s16    q5, q0, q4
+    esp.vsub.s16    q6, q0, q4
+    esp.vst.128.ip  q5, a0, 16
+    esp.vst.128.ip  q6, a5, 16
+    addi    t6, t6, -1
+    bnez    t6, .Lfft_sh_vec
+
+    mv      a0, a5
+    bltu    a0, t4, .Lfft_sh_grp
+    fence
+    ret
+    .size   pie_fft_s16_stage, .-pie_fft_s16_stage
+
+/* int16 配列の最大絶対値を PIE SIMD (8 要素/回) で高速探索:
+ *   a0: const int16_t *z (16B aligned, n_elems >= 8, multiple of 8)
+ *   a1: int n_elems
+ *   ret a0: max(|z[i]|)
+ */
+    .section .iram1.pie_max_abs_s16, "ax", @progbits
+    .option norvc
+    .global pie_max_abs_s16
+    .type   pie_max_abs_s16, @function
+    .balign 4
+pie_max_abs_s16:
+    addi    sp, sp, -32
+    srli    t0, a1, 3                   # n_vecs = n_elems / 8
+    esp.vld.128.ip  q4, a0, 0           # vmax = z[0..7]
+    esp.vld.128.ip  q5, a0, 16          # vmin = z[0..7], a0 += 16
+    addi    t0, t0, -1
+    beqz    t0, .Lma_done
+.Lma_loop:
+    esp.vld.128.ip  q0, a0, 16
+    esp.vmax.s16    q4, q4, q0
+    esp.vmin.s16    q5, q5, q0
+    addi    t0, t0, -1
+    bnez    t0, .Lma_loop
+.Lma_done:
+    mv      a2, sp
+    esp.vst.128.ip  q4, a2, 16          # sp[0..15]  = 8 maxes
+    esp.vst.128.ip  q5, a2, 16          # sp[16..31] = 8 mins
+    fence
+    li      a0, 0
+    li      t2, 8
+    mv      t1, sp
+.Lma_red:
+    lh      t3, 0(t1)                   # max_lane
+    lh      t4, 16(t1)                  # min_lane
+    neg     t4, t4                      # -min_lane
+    bge     a0, t3, 1f
+    mv      a0, t3
+1:
+    bge     a0, t4, 2f
+    mv      a0, t4
+2:
+    addi    t1, t1, 2
+    addi    t2, t2, -1
+    bnez    t2, .Lma_red
+    addi    sp, sp, 32
+    ret
+    .size   pie_max_abs_s16, .-pie_max_abs_s16
+
+/* 16-bit 複素 BFP FFT 全ステージ融合 (len = 4 .. N/2, インライン vmax/vmin 追跡):
+ *   a0: int16_t *z            (16B aligned, 2*N int16, Stage 1+2 済)
+ *   a1: const int16_t *tw_q15 (16B aligned, len=4..N/2 連続配置)
+ *   a2: const int16_t *tw_q14 (16B aligned, len=4..N/2 連続配置)
+ *   a3: int N                 (256 or 512)
+ *   a4: int init_ma           (Stage 1+2 出力の max(|z|))
+ *   ret a0: total_shift       (len=4..N/2 で実施した shift 回数合計)
+ *   使用レジスタ: q0, q1, q2, q4, q5(vmax), q6(vmin), q7(16384) — q3 不使用, esp.lp.setup 不使用
+ */
+    .section .iram1.pie_fft_s16_all, "ax", @progbits
+    .option norvc
+    .global pie_fft_s16_all
+    .type   pie_fft_s16_all, @function
+    .balign 4
+pie_fft_s16_all:
+    addi    sp, sp, -64
+    sw      s0, 32(sp)
+    sw      s1, 36(sp)
+    sw      s2, 40(sp)
+    sw      s3, 44(sp)
+    sw      s4, 48(sp)
+    sw      s5, 52(sp)
+    sw      s6, 56(sp)
+    sw      s7, 60(sp)
+
+    mv      s0, a0                      # s0 = z_base
+    slli    t1, a3, 2                   # t1 = N * 4 bytes
+    add     s1, a0, t1                  # s1 = z_end
+    mv      s2, a1                      # s2 = tw_q15_base
+    mv      s3, a2                      # s3 = tw_q14_base
+    mv      s4, a3                      # s4 = N
+    li      s5, 4                       # s5 = len = 4
+    li      s6, 0                       # s6 = total_shift = 0
+    mv      s7, a4                      # s7 = ma = init_ma
+    li      t0, 12500                   # t0 = shift threshold
+
+    li      a2, 15
+    esp.movx.w.sar  a2                  # SAR = 15
+    la      a2, .Lpie_half_s16
+    esp.vld.128.ip  q7, a2, 0           # q7 = {16384, ...}
+
+.Lfa_stage_loop:
+    addi    t1, s5, -4
+    slli    t1, t1, 2                   # t1 = (len - 4) * 4 bytes
+    slli    t3, s5, 2                   # t3 = len * 4 bytes (half-group stride)
+    srli    t5, s5, 2                   # t5 = len / 4 (vecs per group)
+    mv      a0, s0                      # a0 = ptr_a = z_base
+
+    la      a2, .Lpie_zero_s16
+    esp.vld.128.ip  q5, a2, 0           # q5 = vmax = {0}
+    esp.vld.128.ip  q6, a2, 0           # q6 = vmin = {0}
+
+    bge     s7, t0, .Lfa_sh_stage
+
+    add     t2, s2, t1                  # t2 = tw_q15 + (len-4)*4
+.Lfa_ns_grp:
+    add     a5, a0, t3                  # a5 = ptr_b
+    mv      a1, t2                      # a1 = ptr_tw
+    mv      t6, t5                      # t6 = cnt = len / 4
+.Lfa_ns_vec:
+    esp.vld.128.ip  q0, a0, 0
+    esp.vld.128.ip  q1, a5, 0
+    esp.vld.128.ip  q2, a1, 16
+    esp.cmul.s16    q4, q1, q2, 0
+    esp.cmul.s16    q4, q1, q2, 1
+    esp.vadd.s16    q1, q0, q4
+    esp.vsub.s16    q0, q0, q4
+    esp.vst.128.ip  q1, a0, 16
+    esp.vst.128.ip  q0, a5, 16
+    esp.vmax.s16    q5, q5, q1
+    esp.vmin.s16    q6, q6, q1
+    esp.vmax.s16    q5, q5, q0
+    esp.vmin.s16    q6, q6, q0
+    addi    t6, t6, -1
+    bnez    t6, .Lfa_ns_vec
+    mv      a0, a5
+    bltu    a0, s1, .Lfa_ns_grp
+    j       .Lfa_stage_end
+
+.Lfa_sh_stage:
+    addi    s6, s6, 1                   # total_shift++
+    add     t2, s3, t1                  # t2 = tw_q14 + (len-4)*4
+.Lfa_sh_grp:
+    add     a5, a0, t3
+    mv      a1, t2
+    mv      t6, t5
+.Lfa_sh_vec:
+    esp.vld.128.ip  q0, a0, 0
+    esp.vld.128.ip  q1, a5, 0
+    esp.vld.128.ip  q2, a1, 16
+    esp.cmul.s16    q4, q1, q2, 0
+    esp.cmul.s16    q4, q1, q2, 1
+    esp.vmul.s16    q0, q0, q7
+    esp.vadd.s16    q1, q0, q4
+    esp.vsub.s16    q0, q0, q4
+    esp.vst.128.ip  q1, a0, 16
+    esp.vst.128.ip  q0, a5, 16
+    esp.vmax.s16    q5, q5, q1
+    esp.vmin.s16    q6, q6, q1
+    esp.vmax.s16    q5, q5, q0
+    esp.vmin.s16    q6, q6, q0
+    addi    t6, t6, -1
+    bnez    t6, .Lfa_sh_vec
+    mv      a0, a5
+    bltu    a0, s1, .Lfa_sh_grp
+
+.Lfa_stage_end:
+    slli    s5, s5, 1                   # len *= 2
+    bge     s5, s4, .Lfa_done
+
+    mv      a2, sp
+    esp.vst.128.ip  q5, a2, 16          # sp[0..15]  = 8 maxes
+    esp.vst.128.ip  q6, a2, 16          # sp[16..31] = 8 mins
+    fence
+    li      s7, 0
+    li      t2, 8
+    mv      t1, sp
+.Lfa_red:
+    lh      t3, 0(t1)
+    lh      t4, 16(t1)
+    neg     t4, t4
+    bge     s7, t3, 1f
+    mv      s7, t3
+1:
+    bge     s7, t4, 2f
+    mv      s7, t4
+2:
+    addi    t1, t1, 2
+    addi    t2, t2, -1
+    bnez    t2, .Lfa_red
+    j       .Lfa_stage_loop
+
+.Lfa_done:
+    fence
+    mv      a0, s6
+    lw      s0, 32(sp)
+    lw      s1, 36(sp)
+    lw      s2, 40(sp)
+    lw      s3, 44(sp)
+    lw      s4, 48(sp)
+    lw      s5, 52(sp)
+    lw      s6, 56(sp)
+    lw      s7, 60(sp)
+    addi    sp, sp, 64
+    ret
+    .size   pie_fft_s16_all, .-pie_fft_s16_all
