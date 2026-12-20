@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 580" width="1220" height="580">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 610" width="1240" height="610">
   <defs>
     <style>
       text { font-family: 'Noto Sans CJK JP', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Meiryo', system-ui, -apple-system, sans-serif; fill: #1e293b; }
@@ -8,195 +8,216 @@
       .panel-sub { font-size: 11.5px; fill: #64748b; }
       .axis-label { font-size: 12px; font-weight: 600; fill: #334155; }
       .tick { font-size: 11px; fill: #475569; }
-      .legend { font-size: 11px; fill: #334155; }
-      .val { font-size: 10.5px; font-weight: 600; }
-      .bar-label { font-size: 11px; font-weight: 500; fill: #1e293b; }
+      .legend { font-size: 10.8px; fill: #334155; }
+      .val { font-size: 10.5px; font-weight: 700; }
+      .val-sub { font-size: 9.8px; font-weight: 600; }
+      .bar-label { font-size: 11px; font-weight: 600; fill: #1e293b; }
       .annot { font-size: 11px; font-weight: 600; }
     </style>
   </defs>
-  <rect x="0" y="0" width="1220" height="580" rx="12" fill="#f8fafc"/>
+  <rect x="0" y="0" width="1240" height="610" rx="12" fill="#f8fafc"/>
   <text x="28" y="34" class="title">Chibi-TTS for M5Stack CoreP4X — RTF 計測結果</text>
-  <text x="28" y="54" class="subtitle">ESP32-P4 (400 MHz × 2, PIE SIMD, FlashAttention-2, 位相交互 2× FFN)  |  合成のみ RTF 0.194（実時間 5.15×）到達</text>
-  <rect x="24" y="70" width="626" height="486" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="54" class="subtitle">ESP32-P4 (400 MHz × 2, PIE SIMD, FlashAttention-2, 位相交互 2× FFN)  |  合成のみ RTF 0.194（実時間 5.15×）＆ 空き SRAM 262 KiB</text>
+  <rect x="24" y="70" width="626" height="516" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
   <text x="42" y="96" class="panel-title">A. 文章長別 RTF の推移（単文・yamato・PIE 2 コア）</text>
   <text x="42" y="114" class="panel-sub">1.7 秒〜25.0 秒（FAST+ECO は 29.3 秒まで）全領域でリアルタイム（RTF &lt; 1.0）を達成</text>
-  <rect x="86" y="182.2" width="540" height="307.8" fill="#ecfdf5"/>
-  <line x1="86" y1="490.0" x2="626" y2="490.0" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="78" y="494.0" text-anchor="end" class="tick">0.0</text>
-  <line x1="86" y1="428.4" x2="626" y2="428.4" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="78" y="432.4" text-anchor="end" class="tick">0.2</text>
-  <line x1="86" y1="366.9" x2="626" y2="366.9" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="78" y="370.9" text-anchor="end" class="tick">0.4</text>
-  <line x1="86" y1="305.3" x2="626" y2="305.3" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="78" y="309.3" text-anchor="end" class="tick">0.6</text>
-  <line x1="86" y1="243.7" x2="626" y2="243.7" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="78" y="247.7" text-anchor="end" class="tick">0.8</text>
-  <line x1="86" y1="182.2" x2="626" y2="182.2" stroke="#10b981" stroke-width="1.6" stroke-dasharray="6,4"/>
-  <text x="78" y="186.2" text-anchor="end" class="tick">1.0</text>
-  <line x1="86.0" y1="136" x2="86.0" y2="490" stroke="#f1f5f9" stroke-width="1"/>
-  <line x1="86.0" y1="490" x2="86.0" y2="495" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="86.0" y="509" text-anchor="middle" class="tick">0 s</text>
-  <line x1="173.1" y1="136" x2="173.1" y2="490" stroke="#f1f5f9" stroke-width="1"/>
-  <line x1="173.1" y1="490" x2="173.1" y2="495" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="173.1" y="509" text-anchor="middle" class="tick">5 s</text>
-  <line x1="260.2" y1="136" x2="260.2" y2="490" stroke="#f1f5f9" stroke-width="1"/>
-  <line x1="260.2" y1="490" x2="260.2" y2="495" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="260.2" y="509" text-anchor="middle" class="tick">10 s</text>
-  <line x1="347.3" y1="136" x2="347.3" y2="490" stroke="#f1f5f9" stroke-width="1"/>
-  <line x1="347.3" y1="490" x2="347.3" y2="495" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="347.3" y="509" text-anchor="middle" class="tick">15 s</text>
-  <line x1="434.4" y1="136" x2="434.4" y2="490" stroke="#f1f5f9" stroke-width="1"/>
-  <line x1="434.4" y1="490" x2="434.4" y2="495" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="434.4" y="509" text-anchor="middle" class="tick">20 s</text>
-  <line x1="521.5" y1="136" x2="521.5" y2="490" stroke="#f1f5f9" stroke-width="1"/>
-  <line x1="521.5" y1="490" x2="521.5" y2="495" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="521.5" y="509" text-anchor="middle" class="tick">25 s</text>
-  <line x1="608.6" y1="136" x2="608.6" y2="490" stroke="#f1f5f9" stroke-width="1"/>
-  <line x1="608.6" y1="490" x2="608.6" y2="495" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="608.6" y="509" text-anchor="middle" class="tick">30 s</text>
-  <line x1="86" y1="136" x2="86" y2="490" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="356.0" y="532" text-anchor="middle" class="axis-label">音声長（秒）</text>
-  <text x="44" y="313.0" text-anchor="middle" class="axis-label" transform="rotate(-90 44 313.0)">RTF</text>
-  <text x="620" y="176.2" text-anchor="end" class="annot" style="fill:#059669;">RTF = 1.0（リアルタイム境界）</text>
-  <polyline fill="none" stroke="#f87171" stroke-width="2.0" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="115.9,383.2 141.4,373.6 174.4,362.3 243.6,339.5 316.4,315.8 381.8,293.0 448.9,270.8 521.3,245.6"/>
-  <circle cx="115.9" cy="383.2" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
-  <circle cx="141.4" cy="373.6" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
-  <circle cx="174.4" cy="362.3" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
-  <circle cx="243.6" cy="339.5" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
-  <circle cx="316.4" cy="315.8" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
-  <circle cx="381.8" cy="293.0" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
-  <circle cx="448.9" cy="270.8" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
-  <circle cx="521.3" cy="245.6" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
-  <polyline fill="none" stroke="#dc2626" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="115.9,353.6 141.4,347.5 174.4,339.2 243.6,314.5 316.4,289.9 381.8,265.6 448.9,240.0 521.3,205.3"/>
-  <circle cx="115.9" cy="353.6" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="141.4" cy="347.5" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="174.4" cy="339.2" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="243.6" cy="314.5" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="316.4" cy="289.9" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="381.8" cy="265.6" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="448.9" cy="240.0" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="521.3" cy="205.3" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
-  <polyline fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="115.9,431.2 141.4,429.7 174.4,426.6 243.6,422.3 316.4,414.0 381.8,408.4 448.9,403.8 521.3,399.8 597.0,390.3"/>
-  <circle cx="115.9" cy="431.2" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <circle cx="141.4" cy="429.7" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <circle cx="174.4" cy="426.6" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <circle cx="243.6" cy="422.3" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <circle cx="316.4" cy="414.0" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <circle cx="381.8" cy="408.4" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <circle cx="448.9" cy="403.8" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <circle cx="521.3" cy="399.8" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <circle cx="597.0" cy="390.3" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
-  <polyline fill="none" stroke="#2563eb" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="115.9,406.0 141.4,406.3 174.4,406.3 243.6,400.7 316.4,392.4 381.8,386.3 448.9,380.4 521.3,375.2 597.0,366.3"/>
-  <circle cx="115.9" cy="406.0" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="141.4" cy="406.3" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="174.4" cy="406.3" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="243.6" cy="400.7" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="316.4" cy="392.4" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="381.8" cy="386.3" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="448.9" cy="380.4" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="521.3" cy="375.2" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="597.0" cy="366.3" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="115.9" y="343.6" text-anchor="middle" class="val" style="fill:#b91c1c;">0.44</text>
-  <text x="243.6" y="304.5" text-anchor="middle" class="val" style="fill:#b91c1c;">0.57</text>
-  <text x="381.8" y="255.6" text-anchor="middle" class="val" style="fill:#b91c1c;">0.73</text>
-  <text x="517.3" y="195.3" text-anchor="end" class="val" style="fill:#b91c1c;">0.93</text>
-  <text x="119.9" y="447.2" text-anchor="start" class="val" style="fill:#0284c7;">0.19</text>
-  <text x="243.6" y="390.7" text-anchor="middle" class="val" style="fill:#1d4ed8;">0.29</text>
-  <text x="448.9" y="370.4" text-anchor="middle" class="val" style="fill:#1d4ed8;">0.36</text>
-  <text x="601.0" y="356.3" text-anchor="end" class="val" style="fill:#1d4ed8;">0.40</text>
-  <rect x="364.7" y="428.4" width="224" height="36" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
-  <text x="372.7" y="443.4" class="annot" style="fill:#1d4ed8;">FAST+ECO: 29.3 s も RTF 0.40</text>
-  <text x="372.7" y="457.4" class="annot" style="fill:#1d4ed8;">（合成のみ 0.32・SRAM 258 KiB 空き）</text>
-  <rect x="98" y="144" width="186" height="86" rx="6" fill="#ffffff" fill-opacity="0.95" stroke="#e2e8f0" stroke-width="1"/>
-  <line x1="108" y1="161" x2="132" y2="161" stroke="#dc2626" stroke-width="2.8"/>
-  <circle cx="120" cy="161" r="3.4" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
-  <text x="140" y="165" class="legend">NORMAL 読み+合成全体</text>
-  <line x1="108" y1="180" x2="132" y2="180" stroke="#f87171" stroke-width="2.0" stroke-dasharray="5,3"/>
-  <circle cx="120" cy="180" r="2.6" fill="#ffffff" stroke="#f87171" stroke-width="1.4"/>
-  <text x="140" y="184" class="legend">NORMAL 合成のみ</text>
-  <line x1="108" y1="199" x2="132" y2="199" stroke="#2563eb" stroke-width="2.8"/>
-  <circle cx="120" cy="199" r="3.4" fill="#2563eb" stroke="#ffffff" stroke-width="1"/>
-  <text x="140" y="203" class="legend">FAST+ECO 読み+合成全体</text>
-  <line x1="108" y1="218" x2="132" y2="218" stroke="#38bdf8" stroke-width="2.0" stroke-dasharray="5,3"/>
-  <circle cx="120" cy="218" r="2.6" fill="#ffffff" stroke="#38bdf8" stroke-width="1.4"/>
-  <text x="140" y="222" class="legend">FAST+ECO 合成のみ</text>
-  <rect x="668" y="70" width="528" height="486" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="686" y="96" class="panel-title">B. 条件別 RTF 比較（標準 6 文合計）</text>
-  <text x="686" y="114" class="panel-sub">上バー：読み＋合成全体 RTF ／ 下バー：合成のみ RTF</text>
-  <rect x="862" y="136" width="59.6" height="354" fill="#ecfdf5"/>
-  <line x1="862.0" y1="136" x2="862.0" y2="490" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="862.0" y="509" text-anchor="middle" class="tick">0.0</text>
-  <line x1="921.6" y1="136" x2="921.6" y2="490" stroke="#10b981" stroke-width="1.6" stroke-dasharray="6,4"/>
-  <text x="921.6" y="509" text-anchor="middle" class="tick">1.0</text>
-  <line x1="981.2" y1="136" x2="981.2" y2="490" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="981.2" y="509" text-anchor="middle" class="tick">2.0</text>
-  <line x1="1040.8" y1="136" x2="1040.8" y2="490" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="1040.8" y="509" text-anchor="middle" class="tick">3.0</text>
-  <line x1="1100.5" y1="136" x2="1100.5" y2="490" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="1100.5" y="509" text-anchor="middle" class="tick">4.0</text>
-  <line x1="1160.1" y1="136" x2="1160.1" y2="490" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="1160.1" y="509" text-anchor="middle" class="tick">5.0</text>
-  <line x1="862" y1="490" x2="1172" y2="490" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="1017.0" y="532" text-anchor="middle" class="axis-label">RTF</text>
-  <text x="926.6" y="149" class="annot" style="fill:#059669;">RTF = 1.0</text>
-  <text x="852" y="162.1" text-anchor="end" class="bar-label">FAST+ECO / PIE 2コア (mio)</text>
-  <rect x="862" y="144.1" width="15.8" height="12.5" rx="3" fill="#2563eb"/>
-  <text x="882.8" y="154.3" class="val" style="fill:#1d4ed8;">0.265</text>
-  <rect x="862" y="159.6" width="11.6" height="12.5" rx="3" fill="#7dd3fc"/>
-  <text x="878.6" y="169.8" class="val" style="fill:#64748b;">0.194</text>
-  <line x1="682" y1="180.2" x2="1172" y2="180.2" stroke="#f1f5f9" stroke-width="1"/>
-  <text x="852" y="206.4" text-anchor="end" class="bar-label">FAST / PIE 2コア (mio)</text>
-  <rect x="862" y="188.4" width="15.7" height="12.5" rx="3" fill="#2563eb"/>
-  <text x="882.7" y="198.6" class="val" style="fill:#1d4ed8;">0.263</text>
-  <rect x="862" y="203.9" width="11.6" height="12.5" rx="3" fill="#7dd3fc"/>
-  <text x="878.6" y="214.1" class="val" style="fill:#64748b;">0.195</text>
-  <line x1="682" y1="224.5" x2="1172" y2="224.5" stroke="#f1f5f9" stroke-width="1"/>
-  <text x="852" y="250.6" text-anchor="end" class="bar-label">FAST+ECO / PIE 2コア (yamato)</text>
-  <rect x="862" y="232.6" width="16.3" height="12.5" rx="3" fill="#2563eb"/>
-  <text x="883.3" y="242.8" class="val" style="fill:#1d4ed8;">0.274</text>
-  <rect x="862" y="248.1" width="11.6" height="12.5" rx="3" fill="#7dd3fc"/>
-  <text x="878.6" y="258.3" class="val" style="fill:#64748b;">0.195</text>
-  <line x1="682" y1="268.8" x2="1172" y2="268.8" stroke="#f1f5f9" stroke-width="1"/>
-  <text x="852" y="294.9" text-anchor="end" class="bar-label">FAST+ECO / PIE 1コア (yamato)</text>
-  <rect x="862" y="276.9" width="25.2" height="12.5" rx="3" fill="#2563eb"/>
-  <rect x="919.6" y="276.9" width="4" height="12.5" fill="#ffffff"/>
-  <text x="892.2" y="287.1" class="val" style="fill:#1d4ed8;">0.423</text>
-  <rect x="862" y="292.4" width="18.4" height="12.5" rx="3" fill="#7dd3fc"/>
-  <text x="885.4" y="302.6" class="val" style="fill:#64748b;">0.308</text>
-  <line x1="682" y1="313.0" x2="1172" y2="313.0" stroke="#f1f5f9" stroke-width="1"/>
-  <text x="852" y="339.1" text-anchor="end" class="bar-label">NORMAL / PIE 2コア (mio)</text>
-  <rect x="862" y="321.1" width="25.6" height="12.5" rx="3" fill="#dc2626"/>
-  <rect x="919.6" y="321.1" width="4" height="12.5" fill="#ffffff"/>
-  <text x="892.6" y="331.3" class="val" style="fill:#b91c1c;">0.429</text>
-  <rect x="862" y="336.6" width="21.2" height="12.5" rx="3" fill="#fca5a5"/>
-  <text x="888.2" y="346.8" class="val" style="fill:#64748b;">0.356</text>
-  <line x1="682" y1="357.2" x2="1172" y2="357.2" stroke="#f1f5f9" stroke-width="1"/>
-  <text x="852" y="383.4" text-anchor="end" class="bar-label">NORMAL / PIE 2コア (yamato)</text>
-  <rect x="862" y="365.4" width="26.4" height="12.5" rx="3" fill="#dc2626"/>
-  <rect x="919.6" y="365.4" width="4" height="12.5" fill="#ffffff"/>
-  <text x="893.4" y="375.6" class="val" style="fill:#b91c1c;">0.443</text>
-  <rect x="862" y="380.9" width="21.5" height="12.5" rx="3" fill="#fca5a5"/>
-  <text x="888.5" y="391.1" class="val" style="fill:#64748b;">0.361</text>
-  <line x1="682" y1="401.5" x2="1172" y2="401.5" stroke="#f1f5f9" stroke-width="1"/>
-  <text x="852" y="427.6" text-anchor="end" class="bar-label">NORMAL / C 2コア (yamato)</text>
-  <rect x="862" y="409.6" width="141.2" height="12.5" rx="3" fill="#475569"/>
-  <text x="1008.2" y="419.8" class="val" style="fill:#334155;">2.369</text>
-  <rect x="862" y="425.1" width="107.1" height="12.5" rx="3" fill="#94a3b8"/>
-  <text x="974.1" y="435.3" class="val" style="fill:#64748b;">1.796</text>
-  <line x1="682" y1="445.8" x2="1172" y2="445.8" stroke="#f1f5f9" stroke-width="1"/>
-  <text x="852" y="471.9" text-anchor="end" class="bar-label">NORMAL / C 1コア (yamato)</text>
-  <rect x="862" y="453.9" width="266.1" height="12.5" rx="3" fill="#475569"/>
-  <text x="1133.1" y="464.1" class="val" style="fill:#334155;">4.463</text>
-  <rect x="862" y="469.4" width="202.6" height="12.5" rx="3" fill="#94a3b8"/>
-  <text x="1069.6" y="479.6" class="val" style="fill:#64748b;">3.398</text>
-  <rect x="998" y="154" width="168" height="92" rx="6" fill="#ffffff" fill-opacity="0.94" stroke="#e2e8f0" stroke-width="1"/>
-  <rect x="1008" y="164" width="14" height="6" rx="1.5" fill="#2563eb"/>
-  <rect x="1008" y="172" width="14" height="6" rx="1.5" fill="#7dd3fc"/>
-  <text x="1028" y="175" class="legend">FAST (PIE) 全体 / 合成</text>
-  <rect x="1008" y="190" width="14" height="6" rx="1.5" fill="#dc2626"/>
-  <rect x="1008" y="198" width="14" height="6" rx="1.5" fill="#fca5a5"/>
-  <text x="1028" y="201" class="legend">NORMAL (PIE) 全体 / 合成</text>
-  <rect x="1008" y="216" width="14" height="6" rx="1.5" fill="#475569"/>
-  <rect x="1008" y="224" width="14" height="6" rx="1.5" fill="#94a3b8"/>
-  <text x="1028" y="227" class="legend">NORMAL (C) 全体 / 合成</text>
+  <rect x="86" y="189.0" width="540" height="327.0" fill="#ecfdf5"/>
+  <line x1="86" y1="516.0" x2="626" y2="516.0" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="78" y="520.0" text-anchor="end" class="tick">0.0</text>
+  <line x1="86" y1="450.6" x2="626" y2="450.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="78" y="454.6" text-anchor="end" class="tick">0.2</text>
+  <line x1="86" y1="385.2" x2="626" y2="385.2" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="78" y="389.2" text-anchor="end" class="tick">0.4</text>
+  <line x1="86" y1="319.8" x2="626" y2="319.8" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="78" y="323.8" text-anchor="end" class="tick">0.6</text>
+  <line x1="86" y1="254.4" x2="626" y2="254.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="78" y="258.4" text-anchor="end" class="tick">0.8</text>
+  <line x1="86" y1="189.0" x2="626" y2="189.0" stroke="#10b981" stroke-width="1.6" stroke-dasharray="6,4"/>
+  <text x="78" y="193.0" text-anchor="end" class="tick">1.0</text>
+  <line x1="86.0" y1="140" x2="86.0" y2="516" stroke="#f1f5f9" stroke-width="1"/>
+  <line x1="86.0" y1="516" x2="86.0" y2="521" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="86.0" y="535" text-anchor="middle" class="tick">0 s</text>
+  <line x1="173.1" y1="140" x2="173.1" y2="516" stroke="#f1f5f9" stroke-width="1"/>
+  <line x1="173.1" y1="516" x2="173.1" y2="521" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="173.1" y="535" text-anchor="middle" class="tick">5 s</text>
+  <line x1="260.2" y1="140" x2="260.2" y2="516" stroke="#f1f5f9" stroke-width="1"/>
+  <line x1="260.2" y1="516" x2="260.2" y2="521" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="260.2" y="535" text-anchor="middle" class="tick">10 s</text>
+  <line x1="347.3" y1="140" x2="347.3" y2="516" stroke="#f1f5f9" stroke-width="1"/>
+  <line x1="347.3" y1="516" x2="347.3" y2="521" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="347.3" y="535" text-anchor="middle" class="tick">15 s</text>
+  <line x1="434.4" y1="140" x2="434.4" y2="516" stroke="#f1f5f9" stroke-width="1"/>
+  <line x1="434.4" y1="516" x2="434.4" y2="521" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="434.4" y="535" text-anchor="middle" class="tick">20 s</text>
+  <line x1="521.5" y1="140" x2="521.5" y2="516" stroke="#f1f5f9" stroke-width="1"/>
+  <line x1="521.5" y1="516" x2="521.5" y2="521" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="521.5" y="535" text-anchor="middle" class="tick">25 s</text>
+  <line x1="608.6" y1="140" x2="608.6" y2="516" stroke="#f1f5f9" stroke-width="1"/>
+  <line x1="608.6" y1="516" x2="608.6" y2="521" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="608.6" y="535" text-anchor="middle" class="tick">30 s</text>
+  <line x1="86" y1="140" x2="86" y2="516" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="356.0" y="558" text-anchor="middle" class="axis-label">音声長（秒）</text>
+  <text x="44" y="328.0" text-anchor="middle" class="axis-label" transform="rotate(-90 44 328.0)">RTF</text>
+  <text x="620" y="183.0" text-anchor="end" class="annot" style="fill:#059669;">RTF = 1.0（リアルタイム境界）</text>
+  <polyline fill="none" stroke="#f87171" stroke-width="2.0" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="115.9,402.5 141.4,392.4 174.4,380.3 243.6,356.1 316.4,330.9 381.8,306.7 448.9,283.2 521.3,256.4"/>
+  <circle cx="115.9" cy="402.5" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
+  <circle cx="141.4" cy="392.4" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
+  <circle cx="174.4" cy="380.3" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
+  <circle cx="243.6" cy="356.1" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
+  <circle cx="316.4" cy="330.9" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
+  <circle cx="381.8" cy="306.7" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
+  <circle cx="448.9" cy="283.2" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
+  <circle cx="521.3" cy="256.4" r="3.0" fill="#ffffff" stroke="#f87171" stroke-width="1.6"/>
+  <polyline fill="none" stroke="#dc2626" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="115.9,371.2 141.4,364.6 174.4,355.8 243.6,329.6 316.4,303.5 381.8,277.6 448.9,250.5 521.3,213.6"/>
+  <circle cx="115.9" cy="371.2" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="141.4" cy="364.6" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="174.4" cy="355.8" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="243.6" cy="329.6" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="316.4" cy="303.5" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="381.8" cy="277.6" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="448.9" cy="250.5" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="521.3" cy="213.6" r="4.0" fill="#dc2626" stroke="#ffffff" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="115.9,453.6 141.4,451.9 174.4,448.6 243.6,444.1 316.4,435.2 381.8,429.4 448.9,424.5 521.3,420.2 597.0,410.1"/>
+  <circle cx="115.9" cy="453.6" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="141.4" cy="451.9" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="174.4" cy="448.6" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="243.6" cy="444.1" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="316.4" cy="435.2" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="381.8" cy="429.4" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="448.9" cy="424.5" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="521.3" cy="420.2" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <circle cx="597.0" cy="410.1" r="3.0" fill="#ffffff" stroke="#38bdf8" stroke-width="1.6"/>
+  <polyline fill="none" stroke="#2563eb" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="115.9,426.7 141.4,427.1 174.4,427.1 243.6,421.2 316.4,412.4 381.8,405.8 448.9,399.6 521.3,394.0 597.0,384.6"/>
+  <circle cx="115.9" cy="426.7" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="141.4" cy="427.1" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="174.4" cy="427.1" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="243.6" cy="421.2" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="316.4" cy="412.4" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="381.8" cy="405.8" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="448.9" cy="399.6" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="521.3" cy="394.0" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <circle cx="597.0" cy="384.6" r="4.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="115.9" y="361.2" text-anchor="middle" class="val" style="fill:#b91c1c;">0.44</text>
+  <text x="243.6" y="319.6" text-anchor="middle" class="val" style="fill:#b91c1c;">0.57</text>
+  <text x="381.8" y="267.6" text-anchor="middle" class="val" style="fill:#b91c1c;">0.73</text>
+  <text x="517.3" y="203.6" text-anchor="end" class="val" style="fill:#b91c1c;">0.93</text>
+  <text x="119.9" y="469.6" text-anchor="start" class="val" style="fill:#0284c7;">0.19</text>
+  <text x="243.6" y="411.2" text-anchor="middle" class="val" style="fill:#1d4ed8;">0.29</text>
+  <text x="448.9" y="389.6" text-anchor="middle" class="val" style="fill:#1d4ed8;">0.36</text>
+  <text x="601.0" y="374.6" text-anchor="end" class="val" style="fill:#1d4ed8;">0.40</text>
+  <rect x="356" y="454" width="234" height="38" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="366" y="470" class="annot" style="fill:#1d4ed8;">FAST+ECO: 29.3 s 単文も RTF 0.40</text>
+  <text x="366" y="485" class="annot" style="fill:#1d4ed8;">（合成のみ 0.32・SRAM 258 KiB 空き）</text>
+  <rect x="98" y="148" width="186" height="86" rx="6" fill="#ffffff" fill-opacity="0.95" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="108" y1="165" x2="132" y2="165" stroke="#dc2626" stroke-width="2.8"/>
+  <circle cx="120" cy="165" r="3.4" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+  <text x="140" y="169" class="legend">NORMAL 読み+合成全体</text>
+  <line x1="108" y1="184" x2="132" y2="184" stroke="#f87171" stroke-width="2.0" stroke-dasharray="5,3"/>
+  <circle cx="120" cy="184" r="2.6" fill="#ffffff" stroke="#f87171" stroke-width="1.4"/>
+  <text x="140" y="188" class="legend">NORMAL 合成のみ</text>
+  <line x1="108" y1="203" x2="132" y2="203" stroke="#2563eb" stroke-width="2.8"/>
+  <circle cx="120" cy="203" r="3.4" fill="#2563eb" stroke="#ffffff" stroke-width="1"/>
+  <text x="140" y="207" class="legend">FAST+ECO 読み+合成全体</text>
+  <line x1="108" y1="222" x2="132" y2="222" stroke="#38bdf8" stroke-width="2.0" stroke-dasharray="5,3"/>
+  <circle cx="120" cy="222" r="2.6" fill="#ffffff" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="140" y="226" class="legend">FAST+ECO 合成のみ</text>
+  <rect x="668" y="70" width="548" height="516" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="686" y="96" class="panel-title">B. 条件別 RTF 比較（標準 6 文合計・全 4 モード）</text>
+  <text x="686" y="114" class="panel-sub">上バー：読み＋合成全体 RTF ／ 下バー：合成のみ RTF（括弧内は実時間比）</text>
+  <rect x="868" y="138" width="63.1" height="378" fill="#ecfdf5"/>
+  <line x1="868.0" y1="138" x2="868.0" y2="516" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="868.0" y="535" text-anchor="middle" class="tick">0.0</text>
+  <line x1="931.1" y1="138" x2="931.1" y2="516" stroke="#10b981" stroke-width="1.6" stroke-dasharray="6,4"/>
+  <text x="931.1" y="535" text-anchor="middle" class="tick">1.0</text>
+  <line x1="994.2" y1="138" x2="994.2" y2="516" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="994.2" y="535" text-anchor="middle" class="tick">2.0</text>
+  <line x1="1057.2" y1="138" x2="1057.2" y2="516" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1057.2" y="535" text-anchor="middle" class="tick">3.0</text>
+  <line x1="1120.3" y1="138" x2="1120.3" y2="516" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1120.3" y="535" text-anchor="middle" class="tick">4.0</text>
+  <line x1="1183.4" y1="138" x2="1183.4" y2="516" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1183.4" y="535" text-anchor="middle" class="tick">5.0</text>
+  <line x1="868" y1="516" x2="1196" y2="516" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="1032.0" y="558" text-anchor="middle" class="axis-label">RTF</text>
+  <text x="936.1" y="149" class="annot" style="fill:#059669;">RTF = 1.0</text>
+  <text x="858" y="178.1" text-anchor="end" class="bar-label">FAST+ECO / PIE 2コア (mio)</text>
+  <rect x="868" y="161.4" width="16.7" height="11.5" rx="2.5" fill="#2563eb"/>
+  <text x="889.7" y="170.9" class="val" style="fill:#1d4ed8;">0.265</text>
+  <rect x="868" y="175.4" width="12.2" height="11.5" rx="2.5" fill="#7dd3fc"/>
+  <rect x="928.6" y="174.4" width="5" height="13.5" fill="#ffffff"/>
+  <text x="885.2" y="184.9" class="val-sub" style="fill:#475569;">0.194 (5.15×)</text>
+  <line x1="682" y1="194.2" x2="1196" y2="194.2" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="858" y="218.3" text-anchor="end" class="bar-label">FAST / PIE 2コア (mio)</text>
+  <rect x="868" y="201.6" width="16.6" height="11.5" rx="2.5" fill="#d97706"/>
+  <text x="889.6" y="211.1" class="val" style="fill:#b45309;">0.263</text>
+  <rect x="868" y="215.6" width="12.3" height="11.5" rx="2.5" fill="#fcd34d"/>
+  <rect x="928.6" y="214.6" width="5" height="13.5" fill="#ffffff"/>
+  <text x="885.3" y="225.1" class="val-sub" style="fill:#475569;">0.195 (5.12×)</text>
+  <line x1="682" y1="234.4" x2="1196" y2="234.4" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="858" y="258.6" text-anchor="end" class="bar-label">FAST+ECO / PIE 2コア (yamato)</text>
+  <rect x="868" y="241.8" width="17.3" height="11.5" rx="2.5" fill="#2563eb"/>
+  <text x="890.3" y="251.3" class="val" style="fill:#1d4ed8;">0.274</text>
+  <rect x="868" y="255.8" width="12.3" height="11.5" rx="2.5" fill="#7dd3fc"/>
+  <rect x="928.6" y="254.8" width="5" height="13.5" fill="#ffffff"/>
+  <text x="885.3" y="265.3" class="val-sub" style="fill:#475569;">0.195 (5.14×)</text>
+  <line x1="682" y1="274.7" x2="1196" y2="274.7" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="858" y="298.8" text-anchor="end" class="bar-label">FAST+ECO / PIE 1コア (yamato)</text>
+  <rect x="868" y="282.0" width="26.7" height="11.5" rx="2.5" fill="#2563eb"/>
+  <rect x="928.6" y="281.0" width="5" height="13.5" fill="#ffffff"/>
+  <text x="899.7" y="291.5" class="val" style="fill:#1d4ed8;">0.423</text>
+  <rect x="868" y="296.0" width="19.4" height="11.5" rx="2.5" fill="#7dd3fc"/>
+  <rect x="928.6" y="295.0" width="5" height="13.5" fill="#ffffff"/>
+  <text x="892.4" y="305.5" class="val-sub" style="fill:#475569;">0.308 (3.25×)</text>
+  <line x1="682" y1="314.9" x2="1196" y2="314.9" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="858" y="339.0" text-anchor="end" class="bar-label">NORMAL / PIE 2コア (mio)</text>
+  <rect x="868" y="322.2" width="27.1" height="11.5" rx="2.5" fill="#dc2626"/>
+  <rect x="928.6" y="321.2" width="5" height="13.5" fill="#ffffff"/>
+  <text x="900.1" y="331.8" class="val" style="fill:#b91c1c;">0.429</text>
+  <rect x="868" y="336.2" width="22.5" height="11.5" rx="2.5" fill="#fca5a5"/>
+  <rect x="928.6" y="335.2" width="5" height="13.5" fill="#ffffff"/>
+  <text x="895.5" y="345.8" class="val-sub" style="fill:#475569;">0.356 (2.81×)</text>
+  <line x1="682" y1="355.1" x2="1196" y2="355.1" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="858" y="379.2" text-anchor="end" class="bar-label">NORMAL / PIE 2コア (yamato)</text>
+  <rect x="868" y="362.5" width="27.9" height="11.5" rx="2.5" fill="#dc2626"/>
+  <rect x="928.6" y="361.5" width="5" height="13.5" fill="#ffffff"/>
+  <text x="900.9" y="372.0" class="val" style="fill:#b91c1c;">0.443</text>
+  <rect x="868" y="376.5" width="22.8" height="11.5" rx="2.5" fill="#fca5a5"/>
+  <rect x="928.6" y="375.5" width="5" height="13.5" fill="#ffffff"/>
+  <text x="895.8" y="386.0" class="val-sub" style="fill:#475569;">0.361 (2.77×)</text>
+  <line x1="682" y1="395.3" x2="1196" y2="395.3" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="858" y="419.4" text-anchor="end" class="bar-label">ECO / PIE 2コア (yamato)</text>
+  <rect x="868" y="402.7" width="28.1" height="11.5" rx="2.5" fill="#0f766e"/>
+  <rect x="928.6" y="401.7" width="5" height="13.5" fill="#ffffff"/>
+  <text x="901.1" y="412.2" class="val" style="fill:#0f766e;">0.445</text>
+  <rect x="868" y="416.7" width="22.6" height="11.5" rx="2.5" fill="#5eead4"/>
+  <rect x="928.6" y="415.7" width="5" height="13.5" fill="#ffffff"/>
+  <text x="895.6" y="426.2" class="val-sub" style="fill:#475569;">0.359 (2.78×)</text>
+  <line x1="682" y1="435.6" x2="1196" y2="435.6" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="858" y="459.7" text-anchor="end" class="bar-label">NORMAL / C 2コア (yamato)</text>
+  <rect x="868" y="442.9" width="149.4" height="11.5" rx="2.5" fill="#475569"/>
+  <text x="1022.4" y="452.4" class="val" style="fill:#334155;">2.369</text>
+  <rect x="868" y="456.9" width="113.3" height="11.5" rx="2.5" fill="#94a3b8"/>
+  <text x="986.3" y="466.4" class="val-sub" style="fill:#475569;">1.796</text>
+  <line x1="682" y1="475.8" x2="1196" y2="475.8" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="858" y="499.9" text-anchor="end" class="bar-label">NORMAL / C 1コア (yamato)</text>
+  <rect x="868" y="483.1" width="281.5" height="11.5" rx="2.5" fill="#475569"/>
+  <text x="1154.5" y="492.6" class="val" style="fill:#334155;">4.463</text>
+  <rect x="868" y="497.1" width="214.3" height="11.5" rx="2.5" fill="#94a3b8"/>
+  <text x="1087.3" y="506.6" class="val-sub" style="fill:#475569;">3.398</text>
+  <rect x="1004" y="152" width="190" height="134" rx="6" fill="#ffffff" fill-opacity="0.96" stroke="#e2e8f0" stroke-width="1"/>
+  <rect x="1014" y="164" width="14" height="5.5" rx="1.5" fill="#2563eb"/>
+  <rect x="1014" y="171.5" width="14" height="5.5" rx="1.5" fill="#7dd3fc"/>
+  <text x="1034" y="174.5" class="legend">FAST+ECO (最速・省SRAM)</text>
+  <rect x="1014" y="188" width="14" height="5.5" rx="1.5" fill="#d97706"/>
+  <rect x="1014" y="195.5" width="14" height="5.5" rx="1.5" fill="#fcd34d"/>
+  <text x="1034" y="198.5" class="legend">FAST (高速)</text>
+  <rect x="1014" y="212" width="14" height="5.5" rx="1.5" fill="#dc2626"/>
+  <rect x="1014" y="219.5" width="14" height="5.5" rx="1.5" fill="#fca5a5"/>
+  <text x="1034" y="222.5" class="legend">NORMAL (標準・高音質)</text>
+  <rect x="1014" y="236" width="14" height="5.5" rx="1.5" fill="#0f766e"/>
+  <rect x="1014" y="243.5" width="14" height="5.5" rx="1.5" fill="#5eead4"/>
+  <text x="1034" y="246.5" class="legend">ECO (省SRAM・高音質)</text>
+  <rect x="1014" y="260" width="14" height="5.5" rx="1.5" fill="#475569"/>
+  <rect x="1014" y="267.5" width="14" height="5.5" rx="1.5" fill="#94a3b8"/>
+  <text x="1034" y="270.5" class="legend">NORMAL C版 (比較基準)</text>
 </svg>
