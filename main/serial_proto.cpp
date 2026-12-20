@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 #include "serial_proto.h"
 #include "app_state.h"
 #include "bench.h"

@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -35,10 +38,12 @@ float quantize_row_asym_s8(const float *x, int k, int k_pad, int8_t *q, float *o
 // Pure C reference kernels
 void gemv_s8_16_c(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16);
 void gemv_s8_16_multi_c(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out);
+void gemm_s8_16_mf_c(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out);
 
 extern "C" {
 void pie_gemv_s8_16(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16);
 void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out);
+void pie_gemm_s8_16_mf(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out);
 }
 
 bool pie_self_test(bool verbose = false);

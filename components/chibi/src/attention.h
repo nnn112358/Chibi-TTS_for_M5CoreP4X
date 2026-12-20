@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Multi-Head Attention（2 コア・ヘッド並列 / FlashAttention-2 SRAM タイル化 / FAST 2× 間引き対応）
 #include "nn_ops.h"

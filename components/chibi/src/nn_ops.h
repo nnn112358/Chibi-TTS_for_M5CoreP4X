@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // 内部 NN 演算プリミティブ（LayerNorm / Depthwise Conv / Linear / Embedding / RoPE）
 #include "chibi/fast_math.h"
@@ -70,7 +73,7 @@ struct AlignedBuf {
 struct RotaryTable {
     AlignedBuf<float> cos_tab, sin_tab;
     int len = 0;
-    explicit RotaryTable(int n);
+    explicit RotaryTable(int n, float pos_scale = 1.0f, float pos_offset = 0.0f);
 };
 
 // 1 ヘッド分の RoPE を SRAM 上の tmp_f[D] に直接適用
@@ -102,7 +105,8 @@ void layer_norm_quant_sym(const float *x, int T, int C, const float *w, const fl
 void layer_norm_dw_conv1d_quant_sym(const float *x, int T, int C,
                                     const float *ln_w, const float *ln_b,
                                     const TensorView &dw_w, const float *dw_b,
-                                    int8_t *out_q, float *out_s, int out_step = 1, int out_phase = 0);
+                                    int8_t *out_q, float *out_s, int out_step = 1, int out_phase = 0,
+                                    bool half_rate_dw = false);
 
 void add_inplace(float *dst, const float *src, size_t n);
 void apply_gelu_inplace(float *x, size_t n);

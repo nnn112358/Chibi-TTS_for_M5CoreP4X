@@ -1,3 +1,6 @@
+# Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+# Author: @nnn112358 (https://github.com/nnn112358)
+# SPDX-License-Identifier: Apache-2.0
 """CoreP4X とのシリアル通信ツール（文送信・計測・波形受信・PC 版との比較）。
 
 使い方:

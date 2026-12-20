@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 #include "chibi/chibi.h"
 #include "chibi/fast_math.h"
 #include "chibi/kernels.h"
@@ -368,76 +371,83 @@ void ChibiTTS::synthesize(const Layer1 &x_in, const Options &o, const Sink &sink
 
     const int C = 192, HEADS = 4, FF = 640;
 
-    auto run_tts_stack = [&](float *buf, int T, const std::string &name, int n_layers,
-                             const RotaryTable &rot, int kv_step, int ffn_half_layers) {
-        AlignedBuf<int8_t> q_buf((size_t)T * C);
-        AlignedBuf<float> s_buf((size_t)T);
-        const int T_half = (T + 1) / 2;
-        const int ff_rows = (ffn_half_layers >= n_layers && T > 4) ? T_half : T;
-        AlignedBuf<int8_t> ff_q((size_t)ff_rows * FF);
-        AlignedBuf<float> ff_s((size_t)ff_rows), ff_m((size_t)ff_rows);
-        AlignedBuf<float> ff_out_half;
-        if (ffn_half_layers > 0 && T > 4) ff_out_half.reset((size_t)T_half * C);
+    auto run_tts_stack = [&](float *buf, int T, const std::string &name, int start_layer, int end_layer,
+                             const RotaryTable &rot, int kv_step, int ffn_half_layers,
+                             bool half_rate_dw = false, bool apply_final_norm = true) {
+        const int n_layers = end_layer - start_layer;
+        if (n_layers > 0) {
+            AlignedBuf<int8_t> q_buf((size_t)T * C);
+            AlignedBuf<float> s_buf((size_t)T);
+            const int T_half = (T + 1) / 2;
+            const int ff_rows = (ffn_half_layers >= n_layers && T > 4) ? T_half : T;
+            AlignedBuf<int8_t> ff_q((size_t)ff_rows * FF);
+            AlignedBuf<float> ff_s((size_t)ff_rows), ff_m((size_t)ff_rows);
+            AlignedBuf<float> ff_out_half;
+            if (ffn_half_layers > 0 && T > 4) ff_out_half.reset((size_t)T_half * C);
 
-        for (int i = 0; i < n_layers; i++) {
-            std::string p = name + ".blocks." + std::to_string(i) + ".";
-            layer_norm_quant_sym(buf, T, C, tensor(p + "norm1.weight").f32(), tensor(p + "norm1.bias").f32(),
-                                 q_buf.data(), s_buf.data());
-            attention_q8_prequant(q_buf.data(), s_buf.data(), T, nullptr, T, C, HEADS,
-                                  tensor(p + "attention.qkv.weight"), tensor(p + "attention.qkv.bias").f32(),
-                                  tensor(p + "attention.out.weight"), tensor(p + "attention.out.bias").f32(),
-                                  &rot, buf, staging_, staging_bytes_, false, true, kv_step);
+            for (int i = start_layer; i < end_layer; i++) {
+                const int rel = i - start_layer;
+                std::string p = name + ".blocks." + std::to_string(i) + ".";
+                layer_norm_quant_sym(buf, T, C, tensor(p + "norm1.weight").f32(), tensor(p + "norm1.bias").f32(),
+                                     q_buf.data(), s_buf.data());
+                attention_q8_prequant(q_buf.data(), s_buf.data(), T, nullptr, T, C, HEADS,
+                                      tensor(p + "attention.qkv.weight"), tensor(p + "attention.qkv.bias").f32(),
+                                      tensor(p + "attention.out.weight"), tensor(p + "attention.out.bias").f32(),
+                                      &rot, buf, staging_, staging_bytes_, false, true, kv_step);
 
-            const bool half_ffn = (i < ffn_half_layers && T > 4);
-            const int ph = i & 1;
-            const int T_ffn = half_ffn ? ((T - ph + 1) / 2) : T;
-            layer_norm_dw_conv1d_quant_sym(buf, T, C,
-                                           tensor(p + "norm2.weight").f32(), tensor(p + "norm2.bias").f32(),
-                                           tensor(p + "depthwise.weight"), tensor(p + "depthwise.bias").f32(),
-                                           q_buf.data(), s_buf.data(), half_ffn ? 2 : 1, ph);
-            const auto &we = tensor(p + "expand.weight");
-            matmul_q8_fused_act_quant(q_buf.data(), s_buf.data(), nullptr, T_ffn, we.cols_pad,
-                                      we.i8(), we.scale, nullptr, tensor(p + "expand.bias").f32(),
-                                      FF, ACT_GELU, ff_q.data(), ff_s.data(), ff_m.data(),
-                                      staging_, staging_bytes_);
-            const auto &wp = tensor(p + "project.weight");
-            if (half_ffn) {
-                matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T_ffn, wp.cols_pad,
-                                 wp.i8(), wp.scale, wp.row_sum, tensor(p + "project.bias").f32(),
-                                 C, align16(C), ff_out_half.data(), C, staging_, staging_bytes_, false);
-                parallel_for_chunks(T, balanced_chunk(T, 32), [&](int t0, int t1) {
-                    for (int t = t0; t < t1; t++) {
-                        float *dst = buf + (size_t)t * C;
-                        if ((t & 1) == ph) {
-                            int e = (t - ph) >> 1;
-                            const float *p0 = ff_out_half.data() + (size_t)e * C;
-                            for (int c = 0; c < C; c += 4) {
-                                dst[c + 0] += p0[c + 0]; dst[c + 1] += p0[c + 1];
-                                dst[c + 2] += p0[c + 2]; dst[c + 3] += p0[c + 3];
-                            }
-                        } else {
-                            int e0 = std::max(0, (t - 1 - ph) >> 1);
-                            int e1 = std::min(T_ffn - 1, (t + 1 - ph) >> 1);
-                            const float *p0 = ff_out_half.data() + (size_t)e0 * C;
-                            const float *p1 = ff_out_half.data() + (size_t)e1 * C;
-                            for (int c = 0; c < C; c += 4) {
-                                dst[c + 0] += 0.5f * (p0[c + 0] + p1[c + 0]);
-                                dst[c + 1] += 0.5f * (p0[c + 1] + p1[c + 1]);
-                                dst[c + 2] += 0.5f * (p0[c + 2] + p1[c + 2]);
-                                dst[c + 3] += 0.5f * (p0[c + 3] + p1[c + 3]);
+                const bool half_ffn = (rel < ffn_half_layers && T > 4);
+                const int ph = i & 1;
+                const int T_ffn = half_ffn ? ((T - ph + 1) / 2) : T;
+                layer_norm_dw_conv1d_quant_sym(buf, T, C,
+                                               tensor(p + "norm2.weight").f32(), tensor(p + "norm2.bias").f32(),
+                                               tensor(p + "depthwise.weight"), tensor(p + "depthwise.bias").f32(),
+                                               q_buf.data(), s_buf.data(), half_ffn ? 2 : 1, ph, half_rate_dw);
+                const auto &we = tensor(p + "expand.weight");
+                matmul_q8_fused_act_quant(q_buf.data(), s_buf.data(), nullptr, T_ffn, we.cols_pad,
+                                          we.i8(), we.scale, nullptr, tensor(p + "expand.bias").f32(),
+                                          FF, ACT_GELU, ff_q.data(), ff_s.data(), ff_m.data(),
+                                          staging_, staging_bytes_);
+                const auto &wp = tensor(p + "project.weight");
+                if (half_ffn) {
+                    matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T_ffn, wp.cols_pad,
+                                     wp.i8(), wp.scale, wp.row_sum, tensor(p + "project.bias").f32(),
+                                     C, align16(C), ff_out_half.data(), C, staging_, staging_bytes_, false);
+                    parallel_for_chunks(T, balanced_chunk(T, 32), [&](int t0, int t1) {
+                        for (int t = t0; t < t1; t++) {
+                            float *dst = buf + (size_t)t * C;
+                            if ((t & 1) == ph) {
+                                int e = (t - ph) >> 1;
+                                const float *p0 = ff_out_half.data() + (size_t)e * C;
+                                for (int c = 0; c < C; c += 4) {
+                                    dst[c + 0] += p0[c + 0]; dst[c + 1] += p0[c + 1];
+                                    dst[c + 2] += p0[c + 2]; dst[c + 3] += p0[c + 3];
+                                }
+                            } else {
+                                int e0 = std::max(0, (t - 1 - ph) >> 1);
+                                int e1 = std::min(T_ffn - 1, (t + 1 - ph) >> 1);
+                                const float *p0 = ff_out_half.data() + (size_t)e0 * C;
+                                const float *p1 = ff_out_half.data() + (size_t)e1 * C;
+                                for (int c = 0; c < C; c += 4) {
+                                    dst[c + 0] += 0.5f * (p0[c + 0] + p1[c + 0]);
+                                    dst[c + 1] += 0.5f * (p0[c + 1] + p1[c + 1]);
+                                    dst[c + 2] += 0.5f * (p0[c + 2] + p1[c + 2]);
+                                    dst[c + 3] += 0.5f * (p0[c + 3] + p1[c + 3]);
+                                }
                             }
                         }
-                    }
-                });
-            } else {
-                matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, wp.cols_pad,
-                                 wp.i8(), wp.scale, wp.row_sum, tensor(p + "project.bias").f32(),
-                                 C, align16(C), buf, C, staging_, staging_bytes_, true);
+                    });
+                } else {
+                    matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, wp.cols_pad,
+                                     wp.i8(), wp.scale, wp.row_sum, tensor(p + "project.bias").f32(),
+                                     C, align16(C), buf, C, staging_, staging_bytes_, true);
+                }
             }
         }
-        AlignedBuf<float> norm_buf((size_t)T * C);
-        layer_norm(buf, norm_buf.data(), T, C, tensor(name + ".norm.weight").f32(), tensor(name + ".norm.bias").f32());
-        std::memcpy(buf, norm_buf.data(), (size_t)T * C * sizeof(float));
+        if (apply_final_norm) {
+            AlignedBuf<float> norm_buf((size_t)T * C);
+            layer_norm(buf, norm_buf.data(), T, C, tensor(name + ".norm.weight").f32(), tensor(name + ".norm.bias").f32());
+            std::memcpy(buf, norm_buf.data(), (size_t)T * C * sizeof(float));
+        }
     };
 
     // Stage 1: TTS Encoder + Duration
@@ -451,7 +461,7 @@ void ChibiTTS::synthesize(const Layer1 &x_in, const Options &o, const Sink &sink
     embed_add_broadcast(tensor("t.voices.weight"), voice, N, enc.data());
     {
         RotaryTable rot_n(N);
-        run_tts_stack(enc.data(), N, "t.encoder", tts_enc_layers_, rot_n, 1, 0);
+        run_tts_stack(enc.data(), N, "t.encoder", 0, tts_enc_layers_, rot_n, 1, 0);
     }
 
     const int P = 128;
@@ -487,36 +497,109 @@ void ChibiTTS::synthesize(const Layer1 &x_in, const Options &o, const Sink &sink
         timings->frames += frames;
     }
 
-    // Stage 2: Frame Expand + Prosody Stack
-    AlignedBuf<float> h((size_t)frames * C);
-    AlignedBuf<float> offset((size_t)frames * 3);
+    // Stage 2: Frame Expand + Prosody Stack (FAST は U-Net 型 T/2 ボトルネック → 最終層フル解像度復元)
+    const bool use_unet_half = (o.fast_mode && frames > 8);
+    const int T_half = (frames + 1) / 2;
+
+    auto upsample_center2 = [](const float *src, float *dst, int T_full, int D) {
+        const int T_h = (T_full + 1) / 2;
+        parallel_for_chunks(T_full, balanced_chunk(T_full, 32), [&](int t0, int t1) {
+            for (int t = t0; t < t1; t++) {
+                int e = t >> 1;
+                int enb = ((t & 1) == 0) ? std::max(0, e - 1) : std::min(T_h - 1, e + 1);
+                const float *p_cur = src + (size_t)e * D;
+                const float *p_nb = src + (size_t)enb * D;
+                float *dp = dst + (size_t)t * D;
+                int d = 0;
+                for (; d + 4 <= D; d += 4) {
+                    dp[d + 0] = 0.75f * p_cur[d + 0] + 0.25f * p_nb[d + 0];
+                    dp[d + 1] = 0.75f * p_cur[d + 1] + 0.25f * p_nb[d + 1];
+                    dp[d + 2] = 0.75f * p_cur[d + 2] + 0.25f * p_nb[d + 2];
+                    dp[d + 3] = 0.75f * p_cur[d + 3] + 0.25f * p_nb[d + 3];
+                }
+                for (; d < D; d++) dp[d] = 0.75f * p_cur[d] + 0.25f * p_nb[d];
+            }
+        });
+    };
+
+    const int T_work = use_unet_half ? T_half : frames;
+    AlignedBuf<float> h((size_t)T_work * C);
+    AlignedBuf<float> offset((size_t)T_work * 3);
     std::vector<uint8_t> vowel(frames, 0);
-    for (int i = 0, t = 0; i < N; i++) {
-        for (int j = 0; j < length[i]; j++, t++) {
-            std::memcpy(h.data() + (size_t)t * C, enc.data() + (size_t)i * C, C * sizeof(float));
-            float at = (j + 0.5f) / (float)length[i];
-            float *op = offset.data() + (size_t)t * 3;
-            op[0] = at;
-            op[1] = 1.0f - at;
-            op[2] = fast_logf(1.0f + (float)length[i]) / 4.0f;
-            vowel[t] = is_vowel(symbols[i]) ? 1 : 0;
+
+    if (use_unet_half) {
+        std::vector<int> frame_tok(frames);
+        AlignedBuf<float> off_full((size_t)frames * 3);
+        for (int i = 0, t = 0; i < N; i++) {
+            for (int j = 0; j < length[i]; j++, t++) {
+                frame_tok[t] = i;
+                float at = (j + 0.5f) / (float)length[i];
+                float *op = off_full.data() + (size_t)t * 3;
+                op[0] = at;
+                op[1] = 1.0f - at;
+                op[2] = fast_logf(1.0f + (float)length[i]) / 4.0f;
+                vowel[t] = is_vowel(symbols[i]) ? 1 : 0;
+            }
+        }
+        for (int e = 0; e < T_work; e++) {
+            int t0 = e * 2, t1 = std::min(t0 + 1, frames - 1);
+            int i0 = frame_tok[t0], i1 = frame_tok[t1];
+            float *hd = h.data() + (size_t)e * C;
+            if (i0 == i1) {
+                std::memcpy(hd, enc.data() + (size_t)i0 * C, C * sizeof(float));
+            } else {
+                const float *e0 = enc.data() + (size_t)i0 * C;
+                const float *e1 = enc.data() + (size_t)i1 * C;
+                for (int c = 0; c < C; c += 4) {
+                    hd[c + 0] = 0.5f * (e0[c + 0] + e1[c + 0]);
+                    hd[c + 1] = 0.5f * (e0[c + 1] + e1[c + 1]);
+                    hd[c + 2] = 0.5f * (e0[c + 2] + e1[c + 2]);
+                    hd[c + 3] = 0.5f * (e0[c + 3] + e1[c + 3]);
+                }
+            }
+            const float *o0 = off_full.data() + (size_t)t0 * 3;
+            const float *o1 = off_full.data() + (size_t)t1 * 3;
+            float *od = offset.data() + (size_t)e * 3;
+            od[0] = 0.5f * (o0[0] + o1[0]);
+            od[1] = 0.5f * (o0[1] + o1[1]);
+            od[2] = 0.5f * (o0[2] + o1[2]);
+        }
+    } else {
+        for (int i = 0, t = 0; i < N; i++) {
+            for (int j = 0; j < length[i]; j++, t++) {
+                std::memcpy(h.data() + (size_t)t * C, enc.data() + (size_t)i * C, C * sizeof(float));
+                float at = (j + 0.5f) / (float)length[i];
+                float *op = offset.data() + (size_t)t * 3;
+                op[0] = at;
+                op[1] = 1.0f - at;
+                op[2] = fast_logf(1.0f + (float)length[i]) / 4.0f;
+                vowel[t] = is_vowel(symbols[i]) ? 1 : 0;
+            }
         }
     }
     enc = AlignedBuf<float>();
 
-    AlignedBuf<float> pos_proj((size_t)frames * C);
-    linear_f32(offset.data(), frames, tensor("t.frame_position.weight"), tensor("t.frame_position.bias").f32(), pos_proj.data());
-    add_inplace(h.data(), pos_proj.data(), (size_t)frames * C);
-    embed_add_broadcast(tensor("t.frame_voices.weight"), voice, frames, h.data());
+    AlignedBuf<float> pos_proj((size_t)T_work * C);
+    linear_f32(offset.data(), T_work, tensor("t.frame_position.weight"), tensor("t.frame_position.bias").f32(), pos_proj.data());
+    add_inplace(h.data(), pos_proj.data(), (size_t)T_work * C);
+    embed_add_broadcast(tensor("t.frame_voices.weight"), voice, T_work, h.data());
     pos_proj = AlignedBuf<float>();
     offset = AlignedBuf<float>();
 
-    RotaryTable rot_f(frames);
-    run_tts_stack(h.data(), frames, "t.prosody_stack", tts_pros_layers_, rot_f,
-                  o.fast_mode ? 2 : 1, o.fast_mode ? tts_pros_layers_ : 0);
+    RotaryTable rot_h = use_unet_half ? RotaryTable(T_half, 2.0f, 0.5f) : RotaryTable(frames);
+    run_tts_stack(h.data(), T_work, "t.prosody_stack", 0, tts_pros_layers_, rot_h,
+                  (!use_unet_half && o.fast_mode) ? 2 : 1,
+                  (!use_unet_half && o.fast_mode) ? tts_pros_layers_ : 0,
+                  use_unet_half, true);
 
     AlignedBuf<float> prosody((size_t)frames * 3);
-    linear_f32(h.data(), frames, tensor("t.prosody_head.weight"), tensor("t.prosody_head.bias").f32(), prosody.data());
+    if (use_unet_half) {
+        AlignedBuf<float> prosody_h((size_t)T_work * 3);
+        linear_f32(h.data(), T_work, tensor("t.prosody_head.weight"), tensor("t.prosody_head.bias").f32(), prosody_h.data());
+        upsample_center2(prosody_h.data(), prosody.data(), frames, 3);
+    } else {
+        linear_f32(h.data(), frames, tensor("t.prosody_head.weight"), tensor("t.prosody_head.bias").f32(), prosody.data());
+    }
 
     std::vector<float> f0(frames);
     double sum = 0.0;
@@ -541,23 +624,51 @@ void ChibiTTS::synthesize(const Layer1 &x_in, const Options &o, const Sink &sink
     int64_t t2 = now_us();
     if (timings) timings->tts_prosody_ms += (t2 - t1) / 1000.0;
 
-    // Stage 3: Acoustic Stack
-    AlignedBuf<float> cond_proj((size_t)frames * C);
-    linear_f32(prosody.data(), frames, tensor("t.prosody_projection.weight"), tensor("t.prosody_projection.bias").f32(), cond_proj.data());
-    add_inplace(h.data(), cond_proj.data(), (size_t)frames * C);
+    // Stage 3: Acoustic Stack (U-Net: 前半 4 層を T/2 ボトルネック、最終 1 層をフル T で復元)
+    AlignedBuf<float> cond_proj((size_t)T_work * C);
+    if (use_unet_half) {
+        AlignedBuf<float> prosody_h((size_t)T_work * 3);
+        for (int e = 0; e < T_work; e++) {
+            int t0 = e * 2, t1 = std::min(t0 + 1, frames - 1);
+            const float *p0 = prosody.data() + (size_t)t0 * 3;
+            const float *p1 = prosody.data() + (size_t)t1 * 3;
+            float *pd = prosody_h.data() + (size_t)e * 3;
+            pd[0] = 0.5f * (p0[0] + p1[0]);
+            pd[1] = 0.5f * (p0[1] + p1[1]);
+            pd[2] = 0.5f * (p0[2] + p1[2]);
+        }
+        linear_f32(prosody_h.data(), T_work, tensor("t.prosody_projection.weight"), tensor("t.prosody_projection.bias").f32(), cond_proj.data());
+    } else {
+        linear_f32(prosody.data(), frames, tensor("t.prosody_projection.weight"), tensor("t.prosody_projection.bias").f32(), cond_proj.data());
+    }
+    add_inplace(h.data(), cond_proj.data(), (size_t)T_work * C);
     cond_proj = AlignedBuf<float>();
     prosody = AlignedBuf<float>();
-
-    run_tts_stack(h.data(), frames, "t.acoustic_stack", tts_acou_layers_, rot_f,
-                  o.fast_mode ? 2 : 1, o.fast_mode ? tts_acou_layers_ : 0);
 
     AlignedBuf<float> harmonic((size_t)frames * HARMONIC);
     AlignedBuf<float> noise((size_t)frames * NOISE);
     const auto &harm_w = (o.fast_mode && fast_voc_harm_.w) ? fast_voc_harm_.tv : tensor("t.vocoder.harmonic.weight");
     const auto &noise_w = (o.fast_mode && fast_voc_noise_.w) ? fast_voc_noise_.tv : tensor("t.vocoder.noise.weight");
-    linear_q8(h.data(), frames, harm_w, tensor("t.vocoder.harmonic.bias").f32(), harmonic.data(), staging_, staging_bytes_);
-    linear_q8(h.data(), frames, noise_w, tensor("t.vocoder.noise.bias").f32(), noise.data(), staging_, staging_bytes_);
-    h = AlignedBuf<float>();
+
+    if (use_unet_half && tts_acou_layers_ >= 2) {
+        // ボトルネック: acou 層 0..(L-2) を T/2 で高速計算（norm なし）
+        run_tts_stack(h.data(), T_half, "t.acoustic_stack", 0, tts_acou_layers_ - 1, rot_h, 1, 0, true, false);
+        // フル解像度復元: T/2 → T へアップサンプルし最終層 (blocks.4) をフル T (2× Attn + 2× FFN) で仕上げ
+        AlignedBuf<float> h_full((size_t)frames * C);
+        upsample_center2(h.data(), h_full.data(), frames, C);
+        h = AlignedBuf<float>();
+        RotaryTable rot_full(frames);
+        run_tts_stack(h_full.data(), frames, "t.acoustic_stack", tts_acou_layers_ - 1, tts_acou_layers_,
+                      rot_full, 2, 1, false, true);
+        linear_q8(h_full.data(), frames, harm_w, tensor("t.vocoder.harmonic.bias").f32(), harmonic.data(), staging_, staging_bytes_);
+        linear_q8(h_full.data(), frames, noise_w, tensor("t.vocoder.noise.bias").f32(), noise.data(), staging_, staging_bytes_);
+    } else {
+        run_tts_stack(h.data(), frames, "t.acoustic_stack", 0, tts_acou_layers_, rot_h,
+                      o.fast_mode ? 2 : 1, o.fast_mode ? tts_acou_layers_ : 0);
+        linear_q8(h.data(), frames, harm_w, tensor("t.vocoder.harmonic.bias").f32(), harmonic.data(), staging_, staging_bytes_);
+        linear_q8(h.data(), frames, noise_w, tensor("t.vocoder.noise.bias").f32(), noise.data(), staging_, staging_bytes_);
+        h = AlignedBuf<float>();
+    }
 
     if (out_f0) *out_f0 = f0;
     if (out_harmonic) out_harmonic->assign(harmonic.data(), harmonic.data() + (size_t)frames * HARMONIC);

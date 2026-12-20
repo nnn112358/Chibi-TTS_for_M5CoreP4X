@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 #include "chibi/kernels.h"
 #include "chibi/fast_math.h"
 
@@ -377,6 +380,13 @@ void gemv_s8_16_multi_c(const int8_t *x_q, const int8_t *w_base, int k_chunks16,
     }
 }
 
+void gemm_s8_16_mf_c(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out) {
+    const size_t k_bytes = (size_t)k_chunks16 * 16;
+    for (int f = 0; f < n_frames; f++) {
+        gemv_s8_16_c(x_q_base + (size_t)f * k_bytes, w_blk, k_chunks16, acc_out + (size_t)f * 16);
+    }
+}
+
 namespace {
 bool g_pie_enabled = false;
 
@@ -497,6 +507,9 @@ extern "C" void pie_gemv_s8_16(const int8_t *x_q, const int8_t *w_blk, int k_chu
 extern "C" void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out) {
     gemv_s8_16_multi_c(x_q, w_base, k_chunks16, n_blocks, acc_out);
 }
+extern "C" void pie_gemm_s8_16_mf(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out) {
+    gemm_s8_16_mf_c(x_q_base, w_blk, k_chunks16, n_frames, acc_out);
+}
 #endif
 
 bool pie_self_test(bool verbose) {
@@ -578,6 +591,33 @@ bool pie_self_test(bool verbose) {
         }
     }
 
+    // multi-frame カーネル (pie_gemm_s8_16_mf) のセルフテスト
+    if (ok) {
+        auto *xm = static_cast<int8_t *>(alloc_aligned(16 * 1024, true));
+        alignas(16) int32_t ref_f[16 * 16], got_f[16 * 16];
+        if (!xm) ok = false;
+        if (ok) {
+            const int pairs[][2] = {{1, 7}, {12, 16}, {16, 12}, {40, 8}};
+            for (auto &pr : pairs) {
+                int kc = pr[0], nf = pr[1];
+                int K = kc * 16;
+                for (int i = 0; i < nf * K; i++) xm[i] = next_s8();
+                for (int i = 0; i < K * 16; i++) w[i] = next_s8();
+                gemm_s8_16_mf_c(xm, w, kc, nf, ref_f);
+                pie_gemm_s8_16_mf(xm, w, kc, nf, got_f);
+                for (int o = 0; o < nf * 16; o++) {
+                    if (ref_f[o] != got_f[o]) {
+                        if (verbose) std::printf("[PIE] FAIL mf K=%d nf=%d o=%d ref=%ld got=%ld\n", K, nf, o, (long)ref_f[o], (long)got_f[o]);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+            free_aligned(xm);
+        }
+    }
+
     free_aligned(w);
     g_pie_enabled = ok;
     if (verbose) std::printf("[PIE] self-test: %s\n", ok ? "PASS (PIE enabled)" : "FAIL (fallback to C)");
@@ -585,7 +625,7 @@ bool pie_self_test(bool verbose) {
 #endif
 }
 
-// ---------------------------------------------------------------- 標準行列積（L1 64KB ブロック化 + 残差加算融合対応）
+// ---------------------------------------------------------------- 標準行列積（マルチフレーム L1 ブロック化 + 小 T 出力チャネル分割）
 void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
                       const int8_t *w_pack, const float *w_scale, const float *w_row_sum, const float *bias,
                       int N, int N_pad, float *out, int out_stride,
@@ -596,7 +636,8 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
     const bool use_pie = g_pie_enabled;
     const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
 
-    // 小 T (yomi / enc) では 1 コア memcpy より L2+L1 ハードウェアキャッシュの並列読込が高速
+    // 小 T (yomi / enc) では 1 コア memcpy を避け、さらに出力チャネル方向 (N) に 2 分割して
+    // 各コアが重みの半分のみを PSRAM から読み込む（PSRAM 帯域 2× 削減 + L2 競合解消）
     int max_tile_blocks = std::min(n_blocks, 64);
     bool use_staging = (staging_buf != nullptr && staging_bytes >= block_bytes && T > 48);
     if (use_staging) {
@@ -609,8 +650,6 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
     float *rs_sram = ks.rs;
     float *bp_sram = ks.bp;
 
-    // L1 D-Cache (64KB/core) に重みサブタイル (<= 32KB) を常駐させ、複数フレームで再利用する！
-    const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));
     const int max_fchunk = (K_pad <= 256) ? 16 : ((K_pad <= 640) ? 12 : 8);
     const int frame_chunk = balanced_chunk(T, max_fchunk);
 
@@ -628,10 +667,12 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
         if (bias) std::memcpy(bp_sram, bias + tile_o0, (size_t)tile_n * sizeof(float));
         else std::memset(bp_sram, 0, (size_t)tile_n * sizeof(float));
 
+        // 1 フレームあたり連続複数ブロックを PSRAM バースト書込みする multi-block PIE
+        const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));
         parallel_for_chunks(T, frame_chunk, [&](int t0, int t1) {
             const int cnt = t1 - t0;
-            alignas(16) int8_t xq_batch[8192];      // 8 KB (>= 16*256, 12*640, 8*1024)
-            alignas(16) int32_t acc_sub[16 * 16];   // 1024 B (最大 16 ブロック)
+            alignas(16) int8_t xq_batch[4096];
+            alignas(16) int32_t acc_sub[16 * 16];
             const bool batch_fits = ((size_t)cnt * K_pad <= sizeof(xq_batch));
             if (batch_fits) {
                 std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
@@ -683,9 +724,7 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
     const bool use_pie = g_pie_enabled;
     const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
 
-    // yomi linear1 (K=256, N=1024, ACT_RELU, 256 KB): 2 タイル融合パス
-    // Tile 0 (512 列) は半行のみ fp32 保存＋mn/mx 追跡、Tile 1 (512 列) は SRAM 上で ReLU 後に全 1024 列を一括 int8 量子化！
-    // → PSRAM 一時領域半減 ＋ 2 回目の並列パス丸ごと排除（PC・CoreP4X でビット完全一致）
+    // yomi linear1 (K=256, N=1024, ACT_RELU): 2 タイル融合パス + マルチフレーム PIE
     const bool use_two_tile_relu = (act == ACT_RELU && !use_asym && N == 1024 && K_pad == 256);
     if (use_two_tile_relu) {
         constexpr int HALF_N = 512;
@@ -698,13 +737,12 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
         float *tmp_half = static_cast<float *>(alloc_aligned((size_t)T * HALF_N * sizeof(float), false));
         float *mn_arr_all = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
         float *mx_arr_all = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
-        const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));  // 8 blocks = 32 KB
-        constexpr int T0_CHUNK = 8;
+        constexpr int T0_CHUNK = 16;
         constexpr int FUSED_CHUNK = 4;
         const int eff_t0_chunk = balanced_chunk(T, T0_CHUNK);
         const int eff_fchunk = balanced_chunk(T, FUSED_CHUNK);
 
-        // Tile 0: columns 0..511 (スタックに work_hi 不要のため 8 フレーム単位で L1 重み再利用 2×!)
+        // Tile 0: columns 0..511 (1 ブロック 4 KB 固定で 16 フレーム一括計算!)
         const int8_t *w0 = w_pack;
         if (use_stg) { std::memcpy(staging_buf, w0, half_w_bytes); w0 = staging_buf; }
         std::memcpy(ws_t, w_scale, HALF_N * sizeof(float));
@@ -714,21 +752,19 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
         parallel_for_chunks(T, eff_t0_chunk, [&](int t0, int t1) {
             const int cnt = t1 - t0;
             alignas(16) int8_t xq_batch[T0_CHUNK * 256];
-            alignas(16) int32_t acc_sub[8 * 16];
+            alignas(16) int32_t acc_mf[T0_CHUNK * 16];
             float mn_loc[T0_CHUNK], mx_loc[T0_CHUNK];
             for (int ti = 0; ti < cnt; ti++) { mn_loc[ti] = 1e30f; mx_loc[ti] = -1e30f; }
             std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
 
-            for (int bi0 = 0; bi0 < HALF_BLK; bi0 += b_l1_tile) {
-                const int b_cnt = std::min(b_l1_tile, HALF_BLK - bi0);
-                const int loc_o = bi0 * 16;
-                const int sub_n = b_cnt * 16;
-                const int8_t *w_sub = w0 + (size_t)bi0 * block_bytes;
+            for (int bi = 0; bi < HALF_BLK; bi++) {
+                const int loc_o = bi * 16;
+                const int8_t *w_blk = w0 + (size_t)bi * block_bytes;
+                if (use_pie) pie_gemm_s8_16_mf(xq_batch, w_blk, k_chunks, cnt, acc_mf);
+                else gemm_s8_16_mf_c(xq_batch, w_blk, k_chunks, cnt, acc_mf);
                 for (int ti = 0; ti < cnt; ti++) {
                     const int t = t0 + ti;
-                    if (use_pie) pie_gemv_s8_16_multi(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
-                    else gemv_s8_16_multi_c(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
-                    dequant_relu_minmax_n(acc_sub, ws_t + loc_o, bp_t + loc_o, x_scale[t], sub_n,
+                    dequant_relu_minmax_n(acc_mf + (size_t)ti * 16, ws_t + loc_o, bp_t + loc_o, x_scale[t], 16,
                                           tmp_half + (size_t)t * HALF_N + loc_o, mn_loc[ti], mx_loc[ti]);
                 }
             }
@@ -748,7 +784,7 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
         parallel_for_chunks(T, eff_fchunk, [&](int t0, int t1) {
             const int cnt = t1 - t0;
             alignas(16) int8_t xq_batch[FUSED_CHUNK * 256];
-            alignas(16) int32_t acc_sub[8 * 16];
+            alignas(16) int32_t acc_mf[FUSED_CHUNK * 16];
             alignas(16) float work_hi[FUSED_CHUNK][HALF_N];  // 8 KB
             alignas(16) int8_t oq_sram[N];                   // 1 KB
             float mn_loc[FUSED_CHUNK], mx_loc[FUSED_CHUNK];
@@ -758,16 +794,14 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
             }
             std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
 
-            for (int bi0 = 0; bi0 < HALF_BLK; bi0 += b_l1_tile) {
-                const int b_cnt = std::min(b_l1_tile, HALF_BLK - bi0);
-                const int loc_o = bi0 * 16;
-                const int sub_n = b_cnt * 16;
-                const int8_t *w_sub = w1 + (size_t)bi0 * block_bytes;
+            for (int bi = 0; bi < HALF_BLK; bi++) {
+                const int loc_o = bi * 16;
+                const int8_t *w_blk = w1 + (size_t)bi * block_bytes;
+                if (use_pie) pie_gemm_s8_16_mf(xq_batch, w_blk, k_chunks, cnt, acc_mf);
+                else gemm_s8_16_mf_c(xq_batch, w_blk, k_chunks, cnt, acc_mf);
                 for (int ti = 0; ti < cnt; ti++) {
                     const int t = t0 + ti;
-                    if (use_pie) pie_gemv_s8_16_multi(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
-                    else gemv_s8_16_multi_c(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
-                    dequant_relu_minmax_n(acc_sub, ws_t + loc_o, bp_t + loc_o, x_scale[t], sub_n,
+                    dequant_relu_minmax_n(acc_mf + (size_t)ti * 16, ws_t + loc_o, bp_t + loc_o, x_scale[t], 16,
                                           work_hi[ti] + loc_o, mn_loc[ti], mx_loc[ti]);
                 }
             }
@@ -800,7 +834,6 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
     // tts expand [640, 192] = 120 KB は省メモリモード (staging_buf==nullptr) でも L1/L2 キャッシュ経由で 1 パス完全融合！
     const bool fits_single = (N <= 640 && K_pad <= 256);
     if (!fits_single) {
-        // タイル分割が必要な場合は一時 fp32 経由（yomi linear1 は L~25 で小さいので ~100KB のみ）
         float *tmp = static_cast<float *>(alloc_aligned((size_t)T * N * sizeof(float), false));
         matmul_q8_packed(x_q, x_scale, x_mid, T, K_pad, w_pack, w_scale, w_row_sum, bias,
                          N, N, tmp, N, staging_buf, staging_bytes, false);
@@ -843,14 +876,13 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
     else std::memset(bp_sram, 0, (size_t)N * sizeof(float));
 
     const auto &glut = gelu_lut();
-    // L1 D-Cache ブロック化 (<= 32KB) + IRAM 配置ヘルパで 4 フレームずつ融合計算
-    const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));
+    // 1 出力ブロック (3 KB) 固定マルチフレーム PIE + 4 フレーム融合計算
     constexpr int FUSED_CHUNK = 4;
     const int eff_fchunk = balanced_chunk(T, FUSED_CHUNK);
     parallel_for_chunks(T, eff_fchunk, [&](int t0, int t1) {
         const int cnt = t1 - t0;
         alignas(16) int8_t xq_batch[FUSED_CHUNK * 256];     // 1 KB
-        alignas(16) int32_t acc_sub[16 * 16];               // 1 KB
+        alignas(16) int32_t acc_mf[FUSED_CHUNK * 16];       // 256 B
         alignas(16) float work_batch[FUSED_CHUNK][640];     // 10 KB
         alignas(16) int8_t oq_sram[640];                    // 0.6 KB
         float mn_arr[FUSED_CHUNK], mx_arr[FUSED_CHUNK];
@@ -861,29 +893,28 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
         std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
 
         const float *gtab = glut.tab;
-        for (int bi0 = 0; bi0 < n_blocks; bi0 += b_l1_tile) {
-            const int b_cnt = std::min(b_l1_tile, n_blocks - bi0);
-            const int loc_o = bi0 * 16;
-            const int sub_n = b_cnt * 16;
-            const int8_t *w_sub = w_base + (size_t)bi0 * block_bytes;
+        for (int bi = 0; bi < n_blocks; bi++) {
+            const int loc_o = bi * 16;
+            const int8_t *w_blk = w_base + (size_t)bi * block_bytes;
             const float *ws_p = ws_sram + loc_o;
             const float *rs_p = rs_sram + loc_o;
             const float *bp_p = bp_sram + loc_o;
+
+            if (use_pie) pie_gemm_s8_16_mf(xq_batch, w_blk, k_chunks, cnt, acc_mf);
+            else gemm_s8_16_mf_c(xq_batch, w_blk, k_chunks, cnt, acc_mf);
 
             for (int ti = 0; ti < cnt; ti++) {
                 const int t = t0 + ti;
                 const float xs = x_scale[t];
                 const float xm = use_asym ? x_mid[t] : 0.0f;
-                if (use_pie) pie_gemv_s8_16_multi(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
-                else gemv_s8_16_multi_c(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
-
+                const int32_t *acc_p = acc_mf + (size_t)ti * 16;
                 float *dst = work_batch[ti] + loc_o;
                 float mn = mn_arr[ti], mx = mx_arr[ti];
                 if (act == ACT_GELU && !use_asym) {
-                    dequant_gelu_minmax_n(acc_sub, ws_p, bp_p, xs, sub_n, gtab, dst, mn, mx);
+                    dequant_gelu_minmax_n(acc_p, ws_p, bp_p, xs, 16, gtab, dst, mn, mx);
                 } else {
-                    for (int i = 0; i < sub_n; i++) {
-                        float v = (float)acc_sub[i] * (xs * ws_p[i]) + bp_p[i];
+                    for (int i = 0; i < 16; i++) {
+                        float v = (float)acc_p[i] * (xs * ws_p[i]) + bp_p[i];
                         if (use_asym) v += xm * rs_p[i];
                         if (act == ACT_GELU) v = glut(v);
                         else if (act == ACT_RELU) v = std::fmax(0.0f, v);

@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 #include "nn_ops.h"
 
 #include <cmath>
@@ -95,18 +98,19 @@ IRAM_ATTR void dw_conv_acc_row(const float * __restrict src, const float * __res
 
 }  // namespace
 
-RotaryTable::RotaryTable(int n) : cos_tab((size_t)n * ROTARY), sin_tab((size_t)n * ROTARY), len(n) {
+RotaryTable::RotaryTable(int n, float pos_scale, float pos_offset) : cos_tab((size_t)n * ROTARY), sin_tab((size_t)n * ROTARY), len(n) {
     constexpr float LN10000 = 9.210340371976184f;
     float inv_freq[ROTARY];
     for (int i = 0; i < ROTARY; i++) {
-        inv_freq[i] = fast_expf(-((2.0f * (float)i) / (2.0f * (float)ROTARY)) * LN10000);
+        inv_freq[i] = fast_expf(-((2.0f * (float)i) / (float)(2 * ROTARY)) * LN10000);
     }
     for (int t = 0; t < n; t++) {
+        float pos = (float)t * pos_scale + pos_offset;
         float *cp = cos_tab.data() + (size_t)t * ROTARY;
         float *sp = sin_tab.data() + (size_t)t * ROTARY;
         for (int i = 0; i < ROTARY; i++) {
             float s, c;
-            fast_sincosf((float)t * inv_freq[i], &s, &c);
+            fast_sincosf(pos * inv_freq[i], &s, &c);
             cp[i] = c;
             sp[i] = s;
         }
@@ -159,17 +163,35 @@ void layer_norm_quant_sym(const float *x, int T, int C, const float *w, const fl
 void layer_norm_dw_conv1d_quant_sym(const float *x, int T, int C,
                                     const float *ln_w, const float *ln_b,
                                     const TensorView &dw_w, const float *dw_b,
-                                    int8_t *out_q, float *out_s, int out_step, int out_phase) {
-    const int K = dw_w.cols;  // 7
-    const int pad = K / 2;    // 3
+                                    int8_t *out_q, float *out_s, int out_step, int out_phase,
+                                    bool half_rate_dw) {
+    const int K_orig = dw_w.cols;  // 7
     const float *wf = dw_w.f32();
     alignas(16) float ln_ws[192], ln_bs[192], dw_bs[192], w_kc[7 * 192];
-    for (int c = 0; c < C; c++) {
-        ln_ws[c] = ln_w[c];
-        ln_bs[c] = ln_b[c];
-        dw_bs[c] = dw_b[c];
-        for (int k = 0; k < K; k++) w_kc[k * C + c] = wf[c * K + k];
+    int K = K_orig;
+    if (half_rate_dw && K_orig == 7) {
+        // 半フレームレート (T/2) 用に 7-tap 学習済みカーネルを物理時間軸一致の 5-tap へ厳密畳み込み
+        K = 5;
+        for (int c = 0; c < C; c++) {
+            ln_ws[c] = ln_w[c];
+            ln_bs[c] = ln_b[c];
+            dw_bs[c] = dw_b[c];
+            const float *wc = wf + c * 7;
+            w_kc[0 * C + c] = 0.5f * wc[0];
+            w_kc[1 * C + c] = 0.5f * wc[0] + wc[1] + 0.5f * wc[2];
+            w_kc[2 * C + c] = 0.5f * wc[2] + wc[3] + 0.5f * wc[4];
+            w_kc[3 * C + c] = 0.5f * wc[4] + wc[5] + 0.5f * wc[6];
+            w_kc[4 * C + c] = 0.5f * wc[6];
+        }
+    } else {
+        for (int c = 0; c < C; c++) {
+            ln_ws[c] = ln_w[c];
+            ln_bs[c] = ln_b[c];
+            dw_bs[c] = dw_b[c];
+            for (int k = 0; k < K; k++) w_kc[k * C + c] = wf[c * K + k];
+        }
     }
+    const int pad = K / 2;  // 3 (full) or 2 (half_rate_dw)
 
     if (out_step == 2 && T > 4) {
         const int ph = out_phase & 1;

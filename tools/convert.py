@@ -1,3 +1,6 @@
+# Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+# Author: @nnn112358 (https://github.com/nnn112358)
+# SPDX-License-Identifier: Apache-2.0
 """公式の fp32 重み (safetensors) → CoreP4X / ホスト共用 model.bin（int8、並べ替え、zlib 圧縮）。
 
   uv run --no-project --with numpy python tools/convert.py \

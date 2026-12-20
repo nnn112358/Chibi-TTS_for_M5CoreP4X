@@ -1,3 +1,6 @@
+# Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+# Author: @nnn112358 (https://github.com/nnn112358)
+# SPDX-License-Identifier: Apache-2.0
 """Stage 1 検証: CoreP4X 用 C++ int8 エンジンと公式 PyTorch fp32 版を比較する。
 
 合格基準 (PLAN.md §6):

@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // CoreP4X アプリ共有状態・4 動作モード定義・発話リクエストキュー
 #include "chibi/chibi.h"

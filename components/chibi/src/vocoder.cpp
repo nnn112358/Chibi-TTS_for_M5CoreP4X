@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 // source-filter ボコーダ（Stage 5 Wave 2 超高速版）
 // - IRAM 配置ゼロコピー置換 Radix-4 / Mixed Radix-2+4 FFT（メモリコピー全廃）
 // - 単精度 pulses（RV32F ソフトウェア double エミュレーション排除 + 等比漸化式 amp で fdiv/fsqrt 全廃）
@@ -63,6 +66,39 @@ inline const BoxMullerRLut &bm_r_lut() {
         g_bm_r_lut = new (m) BoxMullerRLut();
     }
     return *g_bm_r_lut;
+}
+
+// pulses 用 1 / (2 * sin(pi * u)) 逆数 LUT (u in [U_MIN, 0.5], 4 KB): 97% のサンプルで fdiv + sin を全廃
+struct Inv2SinHalfLut {
+    static constexpr int N = 1024;
+    static constexpr float U_MIN = 1.0f / 64.0f;  // 0.015625
+    static constexpr float U_SPAN = 0.5f - U_MIN;
+    static constexpr float INV_STEP = (float)N / U_SPAN;
+    float tab[N + 1];
+    Inv2SinHalfLut() {
+        for (int i = 0; i <= N; i++) {
+            float u = U_MIN + (float)i / INV_STEP;
+            tab[i] = 0.5f / std::sin(3.14159265358979323846f * u);
+        }
+    }
+    inline float operator()(float u) const {
+        float p = (u - U_MIN) * INV_STEP;
+        int idx = (int)p;
+        if (idx >= N) return tab[N];
+        return tab[idx] + (p - (float)idx) * (tab[idx + 1] - tab[idx]);
+    }
+    inline float fast(float u) const {
+        int idx = (int)((u - U_MIN) * INV_STEP + 0.5f);
+        return tab[idx > N ? N : idx];
+    }
+};
+Inv2SinHalfLut *g_inv2sin_lut = nullptr;
+inline const Inv2SinHalfLut &inv2sin_lut() {
+    if (!g_inv2sin_lut) {
+        void *m = alloc_aligned(sizeof(Inv2SinHalfLut), !is_low_memory());
+        g_inv2sin_lut = new (m) Inv2SinHalfLut();
+    }
+    return *g_inv2sin_lut;
 }
 
 IRAM_ATTR void box_muller(const float * __restrict u, float * __restrict out, bool fast_mode = false) {
@@ -824,9 +860,29 @@ template <int N> struct Filter {
 inline float lifter(int i) { return i ? 1.f / (1.f + i / 4.f) : 2.f; }
 
 // 単精度パルス列生成（IRAM 配置・double 排除・等比漸化式 amp & harmonics でサンプル毎 fdiv/fsqrt 全廃）
+// 閉形式の等比和で pulses のフレーム間位相オフセットを O(frames) 事前計算（2 コア並列分割用）
+IRAM_ATTR int64_t advance_pulses_phase(const float * __restrict f0, float following, int frames, int64_t phase) {
+    constexpr float INV_RATE = 1.0f / (float)RATE;
+    for (int t = 0; t < frames; t++) {
+        float f_a = std::max(f0[t], 1.f);
+        float f_b = std::max(t + 1 < frames ? f0[t + 1] : following, 1.f);
+        float ratio = fast_expf((fast_logf(f_b) - fast_logf(f_a)) * (1.0f / (float)HOP));
+        float sum;
+        if (std::fabs(ratio - 1.0f) < 1e-5f) {
+            sum = (float)HOP * f_a * INV_RATE;
+        } else {
+            sum = (f_b - f_a) / ((float)RATE * (ratio - 1.0f));
+        }
+        float frac_last = sum - (float)(int)sum;
+        phase = (phase + (int64_t)fast_round_i(frac_last * (float)STEPS)) % STEPS;
+    }
+    return phase;
+}
+
 IRAM_ATTR void pulses(const float * __restrict f0, float following, int frames, int64_t &phase,
                       float * __restrict out, bool fast_mode = false) {
     const auto &sc = sincos_lut();
+    const auto &idl = inv2sin_lut();
     constexpr float INV_RATE = 1.0f / (float)RATE;
     constexpr float LIM_RATE = LIMIT * (float)RATE;
     constexpr float AMP_COEF = 2.0f / LIM_RATE;
@@ -847,11 +903,18 @@ IRAM_ATTR void pulses(const float * __restrict f0, float following, int frames, 
             for (int i = 0; i < HOP; i++) {
                 sum += f * INV_RATE;
                 float c = sum + start;
-                float theta = TAU * (c - (float)(int)c);
+                float frac = c - (float)(int)c;
+                float theta = TAU * frac;
                 float whole = (float)(int)harmonics;
+                float u = (frac <= 0.5f) ? frac : (1.0f - frac);
 
-                float d = 2.0f * sc.sin_pos_fast(theta * 0.5f);
-                float core = (std::fabs(d) < 1e-6f) ? whole : (sc.sin_pos_fast((whole + 0.5f) * theta) / d - 0.5f);
+                float core;
+                if (u >= Inv2SinHalfLut::U_MIN) {
+                    core = sc.sin_pos_fast((whole + 0.5f) * theta) * idl.fast(u) - 0.5f;
+                } else {
+                    float d = 2.0f * sc.sin_pos_fast(theta * 0.5f);
+                    core = (std::fabs(d) < 1e-6f) ? whole : (sc.sin_pos_fast((whole + 0.5f) * theta) / d - 0.5f);
+                }
                 float top = (harmonics - whole) * sc.cos_pos_fast((whole + 1.0f) * theta);
                 out[i] = (core + top) * amp;
 
@@ -863,11 +926,18 @@ IRAM_ATTR void pulses(const float * __restrict f0, float following, int frames, 
             for (int i = 0; i < HOP; i++) {
                 sum += f * INV_RATE;
                 float c = sum + start;
-                float theta = TAU * (c - (float)(int)c);
+                float frac = c - (float)(int)c;
+                float theta = TAU * frac;
                 float whole = (float)(int)harmonics;
+                float u = (frac <= 0.5f) ? frac : (1.0f - frac);
 
-                float d = 2.0f * sc.sin_pos(theta * 0.5f);
-                float core = (std::fabs(d) < 1e-6f) ? whole : (sc.sin_pos((whole + 0.5f) * theta) / d - 0.5f);
+                float core;
+                if (u >= Inv2SinHalfLut::U_MIN) {
+                    core = sc.sin_pos((whole + 0.5f) * theta) * idl(u) - 0.5f;
+                } else {
+                    float d = 2.0f * sc.sin_pos(theta * 0.5f);
+                    core = (std::fabs(d) < 1e-6f) ? whole : (sc.sin_pos((whole + 0.5f) * theta) / d - 0.5f);
+                }
                 float top = (harmonics - whole) * sc.cos_pos((whole + 1.0f) * theta);
                 out[i] = (core + top) * amp;
 
@@ -1002,20 +1072,35 @@ struct Vocoder {
             int v_held_after = voiced.held + n + (is_end ? 512 : 0);
             int v_count = std::max((v_held_after - 512) / 128 + 1, 0);
 
-            // Step 1: Core 0 = pulses (+ random) || Core 1 = jitter (or random)
+            // Step 1: 2 コア負荷平準化（pulses 前半を Core 0、pulses 後半 + random を Core 1 で並列実行）
+            int nf = b - a;
             if (!fast_mode && depth > 0.f) {
                 parallel_pair(
                     [&]() {
-                        pulses(f0 + a, f0[std::min(b, frames - 1)], b - a, cycle, source_v, false);
+                        pulses(f0 + a, f0[std::min(b, frames - 1)], nf, cycle, source_v, false);
                         random.read(source_n, n);
                     },
                     [&]() {
                         precompute_jitter(v_count);
                     });
+            } else if (nf >= 4) {
+                int nf0 = (nf * 58) / 100;
+                int nf1 = nf - nf0;
+                int64_t cyc0 = cycle;
+                int64_t cyc1 = advance_pulses_phase(f0 + a, f0[a + nf0], nf0, cycle);
+                parallel_pair(
+                    [&]() {
+                        pulses(f0 + a, f0[a + nf0], nf0, cyc0, source_v, fast_mode);
+                    },
+                    [&]() {
+                        pulses(f0 + a + nf0, f0[std::min(b, frames - 1)], nf1, cyc1, source_v + nf0 * HOP, fast_mode);
+                        random.read(source_n, n, fast_mode);
+                    });
+                cycle = cyc1;
             } else {
                 parallel_pair(
                     [&]() {
-                        pulses(f0 + a, f0[std::min(b, frames - 1)], b - a, cycle, source_v, fast_mode);
+                        pulses(f0 + a, f0[std::min(b, frames - 1)], nf, cycle, source_v, fast_mode);
                     },
                     [&]() {
                         random.read(source_n, n, fast_mode);
@@ -1061,10 +1146,12 @@ struct Vocoder {
 
 void relocate_vocoder_luts(bool in_psram) {
     if (g_bm_r_lut) { g_bm_r_lut->~BoxMullerRLut(); free_aligned(g_bm_r_lut); g_bm_r_lut = nullptr; }
+    if (g_inv2sin_lut) { g_inv2sin_lut->~Inv2SinHalfLut(); free_aligned(g_inv2sin_lut); g_inv2sin_lut = nullptr; }
     if (g_fft256) { g_fft256->~Fft<256>(); free_aligned(g_fft256); g_fft256 = nullptr; }
     if (g_fft512) { g_fft512->~Fft<512>(); free_aligned(g_fft512); g_fft512 = nullptr; }
     const bool in_sram = !in_psram;
     if (void *m = alloc_aligned(sizeof(BoxMullerRLut), in_sram)) g_bm_r_lut = new (m) BoxMullerRLut();
+    if (void *m = alloc_aligned(sizeof(Inv2SinHalfLut), in_sram)) g_inv2sin_lut = new (m) Inv2SinHalfLut();
     if (void *m = alloc_aligned(sizeof(Fft<256>), in_sram)) g_fft256 = new (m) Fft<256>();
     if (void *m = alloc_aligned(sizeof(Fft<512>), in_sram)) g_fft512 = new (m) Fft<512>();
 }

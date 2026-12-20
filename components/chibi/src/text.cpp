@@ -1,3 +1,6 @@
+// Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
+// Author: @nnn112358 (https://github.com/nnn112358)
+// SPDX-License-Identifier: Apache-2.0
 // 文字処理。ncnn/text.cpp（chibi_text.py の C++ 移植）をそのまま流用し、メモリからの words.tsv 読み込みを追加。
 #include "chibi/chibi.h"
 
