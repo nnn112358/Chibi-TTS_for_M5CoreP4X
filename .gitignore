@@ -1,0 +1,18 @@
+# ESP-IDF build & generated config
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+
+# PC host build
+host/build/
+
+# Model binary (generated from official chibi-weights via tools/convert.py)
+model.bin
+*.bin
+
+# Generated audio & Python cache
+*.wav
+__pycache__/
+*.pyc
+.DS_Store

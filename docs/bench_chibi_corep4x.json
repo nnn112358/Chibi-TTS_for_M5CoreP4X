@@ -1,0 +1,113 @@
+{
+  "model": "chibi_corep4x_int8",
+  "device": "M5Stack CoreP4X (ESP32-P4 rev v3.2, 400 MHz x2, 32 MB HEX PSRAM @ 200 MHz)",
+  "runtime": "C++17 + ESP32-P4 PIE SIMD (xespv), ESP-IDF v5.5.5, M5Unified 0.3.1",
+  "threads": 2,
+  "model_bin_bytes": 14692195,
+  "model_uncompressed_bytes": 15920896,
+  "load_s": 4.32,
+  "bench": {
+    "raw_pie_1core_gmacs": 4.401,
+    "raw_pie_2core_gmacs": 8.454,
+    "matmul_c_1core_gmacs": 0.117,
+    "matmul_pie_1core_gmacs": 1.870,
+    "matmul_pie_2core_gmacs": 2.526,
+    "psram_copy_mbs": 403.3
+  },
+  "memory": {
+    "app_bin_bytes": 1664432,
+    "free_internal_sram_bytes": 58759,
+    "free_psram_idle_bytes": 14680256,
+    "free_psram_min_6sent_normal_bytes": 12740000,
+    "free_psram_min_6sent_fast_bytes": 13044000
+  },
+  "accuracy": {
+    "normal_stage1_yomi_diff_1500": 13,
+    "normal_stage1_f0_median_cent": 2.41,
+    "normal_stage1_envelope_median_db": 0.078,
+    "normal_stage3_pc_vs_device_min_snr_db": 230.8,
+    "fast_stage1_f0_median_cent": 14.14,
+    "fast_stage1_envelope_median_db": 0.679,
+    "fast_stage3_pc_vs_device_min_snr_db": 220.3
+  },
+  "voices": {
+    "yamato": {
+      "audio_s": 15.382,
+      "time_s": 5.6566,
+      "yomi_time_s": 1.3662,
+      "vocoder_time_s": 1.3503,
+      "encoder_time_s": 0.3773,
+      "prosody_time_s": 1.1151,
+      "acoustic_time_s": 2.8139,
+      "total_time_s": 7.0225,
+      "rtf": 0.3677,
+      "xrt": 2.7193,
+      "rtf_with_yomi": 0.4565,
+      "xrt_with_yomi": 2.1904
+    },
+    "mio": {
+      "audio_s": 17.035,
+      "time_s": 6.1779,
+      "yomi_time_s": 1.3664,
+      "vocoder_time_s": 1.3328,
+      "encoder_time_s": 0.3776,
+      "prosody_time_s": 1.2695,
+      "acoustic_time_s": 3.1980,
+      "total_time_s": 7.5442,
+      "rtf": 0.3627,
+      "xrt": 2.7574,
+      "rtf_with_yomi": 0.4429,
+      "xrt_with_yomi": 2.2580
+    }
+  },
+  "voices_fast": {
+    "yamato": {
+      "audio_s": 15.382,
+      "time_s": 3.6777,
+      "yomi_time_s": 1.2562,
+      "vocoder_time_s": 0.5663,
+      "encoder_time_s": 0.3771,
+      "prosody_time_s": 0.8217,
+      "acoustic_time_s": 1.9126,
+      "total_time_s": 4.9339,
+      "rtf": 0.2391,
+      "xrt": 4.1825,
+      "rtf_with_yomi": 0.3208,
+      "xrt_with_yomi": 3.1176
+    },
+    "mio": {
+      "audio_s": 17.035,
+      "time_s": 4.0591,
+      "yomi_time_s": 1.2570,
+      "vocoder_time_s": 0.6222,
+      "encoder_time_s": 0.3767,
+      "prosody_time_s": 0.9216,
+      "acoustic_time_s": 2.1386,
+      "total_time_s": 5.3161,
+      "rtf": 0.2383,
+      "xrt": 4.1967,
+      "rtf_with_yomi": 0.3121,
+      "xrt_with_yomi": 3.2044
+    }
+  },
+  "conditions_6_sentences": [
+    {"mode": "FAST", "simd": "PIE", "threads": 2, "voice": "mio", "audio_s": 17.035, "voice_ms": 4059.1, "total_ms": 5316.1, "rtf_voice": 0.2383, "xrt_voice": 4.197, "rtf_total": 0.3121, "xrt_total": 3.204, "work_psram_kib": 1602, "min_psram_mib": 12.44, "min_int_kib": 56.0},
+    {"mode": "FAST", "simd": "PIE", "threads": 2, "voice": "yamato", "audio_s": 15.382, "voice_ms": 3677.7, "total_ms": 4933.9, "rtf_voice": 0.2391, "xrt_voice": 4.183, "rtf_total": 0.3208, "xrt_total": 3.118, "work_psram_kib": 1592, "min_psram_mib": 12.45, "min_int_kib": 56.0},
+    {"mode": "NORMAL", "simd": "PIE", "threads": 2, "voice": "mio", "audio_s": 17.035, "voice_ms": 6177.9, "total_ms": 7544.2, "rtf_voice": 0.3627, "xrt_voice": 2.757, "rtf_total": 0.4429, "xrt_total": 2.258, "work_psram_kib": 1894, "min_psram_mib": 12.15, "min_int_kib": 56.0},
+    {"mode": "NORMAL", "simd": "PIE", "threads": 2, "voice": "yamato", "audio_s": 15.382, "voice_ms": 5656.6, "total_ms": 7022.5, "rtf_voice": 0.3677, "xrt_voice": 2.719, "rtf_total": 0.4565, "xrt_total": 2.190, "work_psram_kib": 1835, "min_psram_mib": 12.21, "min_int_kib": 56.0},
+    {"mode": "FAST", "simd": "PIE", "threads": 1, "voice": "yamato", "audio_s": 15.382, "voice_ms": 5920.0, "total_ms": 7661.2, "rtf_voice": 0.3849, "xrt_voice": 2.598, "rtf_total": 0.4981, "xrt_total": 2.008, "work_psram_kib": 1592, "min_psram_mib": 12.45, "min_int_kib": 56.0},
+    {"mode": "NORMAL", "simd": "PIE", "threads": 1, "voice": "yamato", "audio_s": 15.382, "voice_ms": 9166.2, "total_ms": 11122.4, "rtf_voice": 0.5959, "xrt_voice": 1.678, "rtf_total": 0.7231, "xrt_total": 1.383, "work_psram_kib": 1835, "min_psram_mib": 12.21, "min_int_kib": 56.0},
+    {"mode": "NORMAL", "simd": "C", "threads": 2, "voice": "yamato", "audio_s": 15.382, "voice_ms": 27621.8, "total_ms": 36445.2, "rtf_voice": 1.7957, "xrt_voice": 0.557, "rtf_total": 2.3693, "xrt_total": 0.422, "work_psram_kib": 1835, "min_psram_mib": 12.22, "min_int_kib": 61.0},
+    {"mode": "NORMAL", "simd": "C", "threads": 1, "voice": "yamato", "audio_s": 15.382, "voice_ms": 52263.3, "total_ms": 68651.7, "rtf_voice": 3.3977, "xrt_voice": 0.294, "rtf_total": 4.4631, "xrt_total": 0.224, "work_psram_kib": 1835, "min_psram_mib": 12.22, "min_int_kib": 60.8}
+  ],
+  "length_scaling_yamato_pie2c": [
+    {"n_clauses": 0, "chars": 11, "audio_s": 1.717, "frames": 161, "normal": {"voice_ms": 595.9, "total_ms": 759.9, "rtf_voice": 0.347, "rtf_total": 0.443, "work_psram_kib": 1485, "min_psram_mib": 12.55}, "fast": {"voice_ms": 405.6, "total_ms": 559.9, "rtf_voice": 0.236, "rtf_total": 0.326, "work_psram_kib": 1485, "min_psram_mib": 12.55}},
+    {"n_clauses": 1, "chars": 21, "audio_s": 3.179, "frames": 298, "normal": {"voice_ms": 1201.6, "total_ms": 1471.4, "rtf_voice": 0.378, "rtf_total": 0.463, "work_psram_kib": 1901, "min_psram_mib": 12.14}, "fast": {"voice_ms": 759.3, "total_ms": 1005.2, "rtf_voice": 0.239, "rtf_total": 0.316, "work_psram_kib": 1604, "min_psram_mib": 12.43}},
+    {"n_clauses": 2, "chars": 30, "audio_s": 5.077, "frames": 476, "normal": {"voice_ms": 2106.1, "total_ms": 2490.3, "rtf_voice": 0.415, "rtf_total": 0.490, "work_psram_kib": 2808, "min_psram_mib": 11.26}, "fast": {"voice_ms": 1263.5, "total_ms": 1602.2, "rtf_voice": 0.249, "rtf_total": 0.316, "work_psram_kib": 2227, "min_psram_mib": 11.83}},
+    {"n_clauses": 4, "chars": 53, "audio_s": 9.045, "frames": 848, "normal": {"voice_ms": 4426.0, "total_ms": 5156.8, "rtf_voice": 0.489, "rtf_total": 0.570, "work_psram_kib": 4702, "min_psram_mib": 9.41}, "fast": {"voice_ms": 2432.9, "total_ms": 3043.7, "rtf_voice": 0.269, "rtf_total": 0.337, "work_psram_kib": 3667, "min_psram_mib": 10.42}},
+    {"n_clauses": 6, "chars": 75, "audio_s": 13.227, "frames": 1240, "normal": {"voice_ms": 7485.0, "total_ms": 8598.9, "rtf_voice": 0.566, "rtf_total": 0.650, "work_psram_kib": 6699, "min_psram_mib": 7.46}, "fast": {"voice_ms": 3845.9, "total_ms": 4729.3, "rtf_voice": 0.291, "rtf_total": 0.357, "work_psram_kib": 5186, "min_psram_mib": 8.94}},
+    {"n_clauses": 8, "chars": 94, "audio_s": 16.981, "frames": 1592, "normal": {"voice_ms": 10864.7, "total_ms": 12380.6, "rtf_voice": 0.640, "rtf_total": 0.729, "work_psram_kib": 8491, "min_psram_mib": 5.71}, "fast": {"voice_ms": 5272.8, "total_ms": 6437.8, "rtf_voice": 0.310, "rtf_total": 0.379, "work_psram_kib": 6548, "min_psram_mib": 7.61}},
+    {"n_clauses": 10, "chars": 117, "audio_s": 20.832, "frames": 1953, "normal": {"voice_ms": 14821.3, "total_ms": 16922.3, "rtf_voice": 0.712, "rtf_total": 0.812, "work_psram_kib": 10331, "min_psram_mib": 3.91}, "fast": {"voice_ms": 6832.5, "total_ms": 8326.7, "rtf_voice": 0.328, "rtf_total": 0.400, "work_psram_kib": 7949, "min_psram_mib": 6.24}},
+    {"n_clauses": 12, "chars": 139, "audio_s": 24.992, "frames": 2343, "normal": {"voice_ms": 19832.6, "total_ms": 23115.5, "rtf_voice": 0.794, "rtf_total": 0.925, "work_psram_kib": 12318, "min_psram_mib": 1.97}, "fast": {"voice_ms": 8765.0, "total_ms": 10630.8, "rtf_voice": 0.351, "rtf_total": 0.425, "work_psram_kib": 9460, "min_psram_mib": 4.76}}
+  ]
+}

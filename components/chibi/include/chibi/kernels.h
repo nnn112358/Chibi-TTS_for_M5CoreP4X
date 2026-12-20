@@ -1,0 +1,73 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+
+namespace chibi {
+
+enum ActKind {
+    ACT_NONE = 0,
+    ACT_RELU = 1,
+    ACT_GELU = 2,
+};
+
+// Aligned allocation helpers (32-byte aligned; on ESP32-P4, internal vs PSRAM)
+void *alloc_aligned(size_t bytes, bool prefer_internal = false);
+void free_aligned(void *ptr);
+
+// Per-utterance peak memory tracking (ESP32-P4)
+void mem_reset_peak();
+void mem_sample_peak();
+size_t mem_min_free_psram();
+size_t mem_min_free_internal();
+
+// Low-memory (SRAM saving) mode: relocates LUTs & kernel scratch to PSRAM
+void set_low_memory(bool en);
+bool is_low_memory();
+void relocate_vocoder_luts(bool in_psram);
+
+// Per-row symmetric int8 quantization: x[0..k-1] -> q[0..k_pad-1] (zero-padded to k_pad)
+float quantize_row_s8(const float *x, int k, int k_pad, int8_t *q);
+
+// Per-row asymmetric int8 quantization: x[i] ≈ scale * q[i] + mid (q in [-127, 127], padded with 0)
+float quantize_row_asym_s8(const float *x, int k, int k_pad, int8_t *q, float *out_mid);
+
+// Pure C reference kernels
+void gemv_s8_16_c(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16);
+void gemv_s8_16_multi_c(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out);
+
+extern "C" {
+void pie_gemv_s8_16(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16);
+void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out);
+}
+
+bool pie_self_test(bool verbose = false);
+bool pie_is_enabled();
+void pie_set_enabled(bool en);
+
+// Compute Y[T, N] = (X_q * x_scale + x_mid) * W_pack^T + bias (optional)
+// If add_to_out == true, adds to existing out[T, out_stride] (fused residual add!).
+void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
+                      const int8_t *w_pack, const float *w_scale, const float *w_row_sum, const float *bias,
+                      int N, int N_pad, float *out, int out_stride,
+                      int8_t *staging_buf = nullptr, size_t staging_bytes = 0,
+                      bool add_to_out = false);
+
+// Fused matmul + activation (ReLU/GELU) + asymmetric int8 quantization of output row directly in internal SRAM.
+// Eliminates writing/reading large [T, 640] or [T, 1024] float32 intermediate tensors to/from PSRAM!
+// Requires N <= 1024 and N == N_pad (multiple of 16).
+void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
+                               const int8_t *w_pack, const float *w_scale, const float *w_row_sum, const float *bias,
+                               int N, ActKind act,
+                               int8_t *out_q, float *out_scale, float *out_mid,
+                               int8_t *staging_buf = nullptr, size_t staging_bytes = 0);
+
+// Parallel work-stealing helpers
+void set_num_threads(int threads);
+int get_num_threads();
+void parallel_for_chunks(int total, int chunk_size, const std::function<void(int start, int end)> &fn);
+void parallel_pair(const std::function<void()> &fn0, const std::function<void()> &fn1);
+
+int64_t now_us();
+
+}  // namespace chibi

@@ -1,0 +1,917 @@
+#include "chibi/kernels.h"
+#include "chibi/fast_math.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+
+#ifdef ESP_PLATFORM
+#include <esp_attr.h>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#else
+#define IRAM_ATTR
+#include <chrono>
+#include <thread>
+#include <vector>
+#endif
+
+namespace chibi {
+
+namespace {
+std::atomic<size_t> g_min_free_psram{SIZE_MAX};
+std::atomic<size_t> g_min_free_int{SIZE_MAX};
+}  // namespace
+
+void mem_sample_peak() {
+#ifdef ESP_PLATFORM
+    size_t fp = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t fi = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t cur = g_min_free_psram.load(std::memory_order_relaxed);
+    while (fp < cur && !g_min_free_psram.compare_exchange_weak(cur, fp, std::memory_order_relaxed)) {}
+    cur = g_min_free_int.load(std::memory_order_relaxed);
+    while (fi < cur && !g_min_free_int.compare_exchange_weak(cur, fi, std::memory_order_relaxed)) {}
+#endif
+}
+
+void mem_reset_peak() {
+#ifdef ESP_PLATFORM
+    g_min_free_psram.store(heap_caps_get_free_size(MALLOC_CAP_SPIRAM), std::memory_order_relaxed);
+    g_min_free_int.store(heap_caps_get_free_size(MALLOC_CAP_INTERNAL), std::memory_order_relaxed);
+#else
+    g_min_free_psram.store(0, std::memory_order_relaxed);
+    g_min_free_int.store(0, std::memory_order_relaxed);
+#endif
+}
+
+size_t mem_min_free_psram() { return g_min_free_psram.load(std::memory_order_relaxed); }
+size_t mem_min_free_internal() { return g_min_free_int.load(std::memory_order_relaxed); }
+
+void *alloc_aligned(size_t bytes, bool prefer_internal) {
+    if (bytes == 0) bytes = 32;
+    size_t sz = (bytes + 31) & ~size_t(31);
+#ifdef ESP_PLATFORM
+    void *p = nullptr;
+    if (prefer_internal) {
+        p = heap_caps_aligned_alloc(32, sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!p) {
+        p = heap_caps_aligned_alloc(32, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    mem_sample_peak();
+    return p;
+#else
+    (void)prefer_internal;
+    void *p = nullptr;
+    if (posix_memalign(&p, 32, sz) != 0) return nullptr;
+    return p;
+#endif
+}
+
+void free_aligned(void *ptr) {
+#ifdef ESP_PLATFORM
+    heap_caps_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+int64_t now_us() {
+#ifdef ESP_PLATFORM
+    return esp_timer_get_time();
+#else
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration_cast<std::chrono::microseconds>(clock::now().time_since_epoch()).count();
+#endif
+}
+
+namespace {
+
+int g_num_threads =
+#ifdef ESP_PLATFORM
+    2;
+#else
+    1;
+#endif
+
+#ifdef ESP_PLATFORM
+struct WorkerState {
+    TaskHandle_t task = nullptr;
+    SemaphoreHandle_t start_sem = nullptr;
+    SemaphoreHandle_t done_sem = nullptr;
+    std::function<void()> job;
+    bool initialized = false;
+};
+
+WorkerState g_worker;
+
+void worker_loop(void *) {
+    while (true) {
+        xSemaphoreTake(g_worker.start_sem, portMAX_DELAY);
+        if (g_worker.job) g_worker.job();
+        xSemaphoreGive(g_worker.done_sem);
+    }
+}
+
+void ensure_worker() {
+    if (g_worker.initialized) return;
+    g_worker.start_sem = xSemaphoreCreateBinary();
+    g_worker.done_sem = xSemaphoreCreateBinary();
+    int target_core = xPortGetCoreID() == 0 ? 1 : 0;
+    xTaskCreatePinnedToCore(worker_loop, "chibi_w", 20480, nullptr,
+                            uxTaskPriorityGet(nullptr), &g_worker.task, target_core);
+    g_worker.initialized = true;
+}
+#endif
+
+}  // namespace
+
+void set_num_threads(int threads) {
+    g_num_threads = std::max(1, threads);
+#ifdef ESP_PLATFORM
+    if (g_num_threads <= 1 && g_worker.initialized) {
+        if (g_worker.task) {
+            vTaskDelete(g_worker.task);
+            g_worker.task = nullptr;
+        }
+        if (g_worker.start_sem) {
+            vSemaphoreDelete(g_worker.start_sem);
+            g_worker.start_sem = nullptr;
+        }
+        if (g_worker.done_sem) {
+            vSemaphoreDelete(g_worker.done_sem);
+            g_worker.done_sem = nullptr;
+        }
+        g_worker.initialized = false;
+    }
+#endif
+}
+int get_num_threads() { return g_num_threads; }
+
+// ---------------------------------------------------------------- 省メモリモード & LUT / スクラッチ動的再配置
+namespace {
+struct KernelScratch {
+    alignas(16) float ws[1024];
+    alignas(16) float rs[1024];
+    alignas(16) float bp[1024];
+};
+
+bool g_low_memory = false;
+SinCosLut *g_sincos_lut = nullptr;
+ExpClampedLut *g_exp_clamped_lut = nullptr;
+ExpNegLut *g_exp_neg_lut = nullptr;
+GeluLut *g_gelu_lut = nullptr;
+KernelScratch *g_kscratch = nullptr;
+
+template <typename T>
+T *alloc_obj(bool prefer_internal) {
+    void *mem = alloc_aligned(sizeof(T), prefer_internal);
+    return mem ? new (mem) T() : nullptr;
+}
+
+template <typename T>
+void free_obj(T *&p) {
+    if (p) {
+        p->~T();
+        free_aligned(p);
+        p = nullptr;
+    }
+}
+
+KernelScratch &kernel_scratch() {
+    if (!g_kscratch) g_kscratch = alloc_obj<KernelScratch>(!g_low_memory);
+    return *g_kscratch;
+}
+}  // namespace
+
+const SinCosLut &sincos_lut() {
+    if (!g_sincos_lut) g_sincos_lut = alloc_obj<SinCosLut>(!g_low_memory);
+    return *g_sincos_lut;
+}
+const ExpClampedLut &exp_clamped_lut() {
+    if (!g_exp_clamped_lut) g_exp_clamped_lut = alloc_obj<ExpClampedLut>(!g_low_memory);
+    return *g_exp_clamped_lut;
+}
+const ExpNegLut &exp_neg_lut() {
+    if (!g_exp_neg_lut) g_exp_neg_lut = alloc_obj<ExpNegLut>(!g_low_memory);
+    return *g_exp_neg_lut;
+}
+const GeluLut &gelu_lut() {
+    if (!g_gelu_lut) g_gelu_lut = alloc_obj<GeluLut>(!g_low_memory);
+    return *g_gelu_lut;
+}
+
+bool is_low_memory() { return g_low_memory; }
+
+void set_low_memory(bool en) {
+    if (g_low_memory == en && g_kscratch != nullptr) return;
+    g_low_memory = en;
+    const bool in_sram = !en;
+    free_obj(g_kscratch);
+    free_obj(g_sincos_lut);
+    free_obj(g_exp_clamped_lut);
+    free_obj(g_exp_neg_lut);
+    free_obj(g_gelu_lut);
+    relocate_vocoder_luts(en);
+
+    g_kscratch = alloc_obj<KernelScratch>(in_sram);
+    g_sincos_lut = alloc_obj<SinCosLut>(in_sram);
+    g_exp_clamped_lut = alloc_obj<ExpClampedLut>(in_sram);
+    g_exp_neg_lut = alloc_obj<ExpNegLut>(in_sram);
+    g_gelu_lut = alloc_obj<GeluLut>(in_sram);
+}
+
+void parallel_for_chunks(int total, int chunk_size, const std::function<void(int, int)> &fn) {
+    if (total <= 0) return;
+    if (g_num_threads <= 1 || total <= chunk_size) {
+        for (int a = 0; a < total; a += chunk_size) fn(a, std::min(a + chunk_size, total));
+        return;
+    }
+
+    std::atomic<int> next_idx{0};
+    auto worker = [&]() {
+        while (true) {
+            int a = next_idx.fetch_add(chunk_size, std::memory_order_relaxed);
+            if (a >= total) break;
+            fn(a, std::min(a + chunk_size, total));
+        }
+    };
+
+#ifdef ESP_PLATFORM
+    ensure_worker();
+    g_worker.job = worker;
+    xSemaphoreGive(g_worker.start_sem);
+    worker();
+    xSemaphoreTake(g_worker.done_sem, portMAX_DELAY);
+    g_worker.job = nullptr;
+#else
+    int n_extra = std::min(g_num_threads - 1, (total + chunk_size - 1) / chunk_size - 1);
+    std::vector<std::thread> pool;
+    pool.reserve(n_extra);
+    for (int i = 0; i < n_extra; i++) pool.emplace_back(worker);
+    worker();
+    for (auto &t : pool) t.join();
+#endif
+}
+
+void parallel_pair(const std::function<void()> &fn0, const std::function<void()> &fn1) {
+    if (g_num_threads <= 1) {
+        fn0();
+        fn1();
+        return;
+    }
+#ifdef ESP_PLATFORM
+    ensure_worker();
+    g_worker.job = fn1;
+    xSemaphoreGive(g_worker.start_sem);
+    fn0();
+    xSemaphoreTake(g_worker.done_sem, portMAX_DELAY);
+    g_worker.job = nullptr;
+#else
+    std::thread t(fn1);
+    fn0();
+    t.join();
+#endif
+}
+
+IRAM_ATTR float quantize_row_s8(const float * __restrict x, int k, int k_pad, int8_t * __restrict q) {
+    float max_abs = 0.0f;
+    int i = 0;
+    for (; i + 4 <= k; i += 4) {
+        float a0 = std::fabs(x[i + 0]);
+        float a1 = std::fabs(x[i + 1]);
+        float a2 = std::fabs(x[i + 2]);
+        float a3 = std::fabs(x[i + 3]);
+        float m0 = std::fmax(a0, a1);
+        float m1 = std::fmax(a2, a3);
+        max_abs = std::fmax(max_abs, std::fmax(m0, m1));
+    }
+    for (; i < k; i++) max_abs = std::fmax(max_abs, std::fabs(x[i]));
+    if (max_abs == 0.0f) {
+        std::memset(q, 0, k_pad);
+        return 1.0f;
+    }
+    float scale = max_abs / 127.0f;
+    float inv = 127.0f / max_abs;
+    i = 0;
+    for (; i + 4 <= k; i += 4) {
+        int v0 = (int)(x[i + 0] * inv + 127.5f) - 127;
+        int v1 = (int)(x[i + 1] * inv + 127.5f) - 127;
+        int v2 = (int)(x[i + 2] * inv + 127.5f) - 127;
+        int v3 = (int)(x[i + 3] * inv + 127.5f) - 127;
+        q[i + 0] = (int8_t)(v0 > 127 ? 127 : (v0 < -127 ? -127 : v0));
+        q[i + 1] = (int8_t)(v1 > 127 ? 127 : (v1 < -127 ? -127 : v1));
+        q[i + 2] = (int8_t)(v2 > 127 ? 127 : (v2 < -127 ? -127 : v2));
+        q[i + 3] = (int8_t)(v3 > 127 ? 127 : (v3 < -127 ? -127 : v3));
+    }
+    for (; i < k; i++) {
+        int v = (int)(x[i] * inv + 127.5f) - 127;
+        q[i] = (int8_t)(v > 127 ? 127 : (v < -127 ? -127 : v));
+    }
+    for (int j = k; j < k_pad; j++) q[j] = 0;
+    return scale;
+}
+
+IRAM_ATTR float quantize_row_asym_s8(const float * __restrict x, int k, int k_pad, int8_t * __restrict q, float *out_mid) {
+    float mn = x[0], mx = x[0];
+    int i = 1;
+    for (; i + 4 <= k; i += 4) {
+        float x0 = x[i + 0], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
+        mn = std::fmin(mn, std::fmin(std::fmin(x0, x1), std::fmin(x2, x3)));
+        mx = std::fmax(mx, std::fmax(std::fmax(x0, x1), std::fmax(x2, x3)));
+    }
+    for (; i < k; i++) {
+        mn = std::fmin(mn, x[i]);
+        mx = std::fmax(mx, x[i]);
+    }
+    float mid = 0.5f * (mn + mx);
+    float half = 0.5f * (mx - mn);
+    *out_mid = mid;
+    if (half < 1e-12f) {
+        std::memset(q, 0, k_pad);
+        return 1.0f;
+    }
+    float scale = half / 127.0f;
+    float inv = 127.0f / half;
+    i = 0;
+    for (; i + 4 <= k; i += 4) {
+        int v0 = (int)((x[i + 0] - mn) * inv + 0.5f) - 127;
+        int v1 = (int)((x[i + 1] - mn) * inv + 0.5f) - 127;
+        int v2 = (int)((x[i + 2] - mn) * inv + 0.5f) - 127;
+        int v3 = (int)((x[i + 3] - mn) * inv + 0.5f) - 127;
+        q[i + 0] = (int8_t)(v0 > 127 ? 127 : (v0 < -127 ? -127 : v0));
+        q[i + 1] = (int8_t)(v1 > 127 ? 127 : (v1 < -127 ? -127 : v1));
+        q[i + 2] = (int8_t)(v2 > 127 ? 127 : (v2 < -127 ? -127 : v2));
+        q[i + 3] = (int8_t)(v3 > 127 ? 127 : (v3 < -127 ? -127 : v3));
+    }
+    for (; i < k; i++) {
+        int v = (int)((x[i] - mn) * inv + 0.5f) - 127;
+        q[i] = (int8_t)(v > 127 ? 127 : (v < -127 ? -127 : v));
+    }
+    for (int j = k; j < k_pad; j++) q[j] = 0;
+    return scale;
+}
+
+void gemv_s8_16_c(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16) {
+    int32_t acc[16] = {};
+    int K = k_chunks16 * 16;
+    for (int k = 0; k < K; k++) {
+        int32_t xv = x_q[k];
+        const int8_t *wp = w_blk + k * 16;
+        for (int o = 0; o < 16; o++) acc[o] += xv * wp[o];
+    }
+    std::memcpy(acc16, acc, sizeof(acc));
+}
+
+void gemv_s8_16_multi_c(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out) {
+    const size_t block_bytes = (size_t)k_chunks16 * 16 * 16;
+    for (int b = 0; b < n_blocks; b++) {
+        gemv_s8_16_c(x_q, w_base + (size_t)b * block_bytes, k_chunks16, acc_out + (size_t)b * 16);
+    }
+}
+
+namespace {
+bool g_pie_enabled = false;
+
+// 2 コアで端数による偏りをなくすバランス分割チャンク長
+inline int balanced_chunk(int T, int max_chunk) {
+    if (g_num_threads <= 1 || T <= 1) return max_chunk;
+    int n_chunks = (T + max_chunk - 1) / max_chunk;
+    if (n_chunks < 2) n_chunks = 2;
+    else if (n_chunks & 1) n_chunks++;
+    return std::min(max_chunk, std::max(1, (T + n_chunks - 1) / n_chunks));
+}
+
+// 一括逆量子化カーネル（IRAM 配置・4 要素アンロール・残差加算融合版あり）
+IRAM_ATTR void dequant_sym_bias_n(const int32_t * __restrict acc, const float * __restrict ws,
+                                  const float * __restrict bp, float xs, int n, float * __restrict dst) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        dst[i + 0] = (float)acc[i + 0] * (xs * ws[i + 0]) + bp[i + 0];
+        dst[i + 1] = (float)acc[i + 1] * (xs * ws[i + 1]) + bp[i + 1];
+        dst[i + 2] = (float)acc[i + 2] * (xs * ws[i + 2]) + bp[i + 2];
+        dst[i + 3] = (float)acc[i + 3] * (xs * ws[i + 3]) + bp[i + 3];
+    }
+    for (; i < n; i++) dst[i] = (float)acc[i] * (xs * ws[i]) + bp[i];
+}
+
+IRAM_ATTR void dequant_sym_add_n(const int32_t * __restrict acc, const float * __restrict ws,
+                                 const float * __restrict bp, float xs, int n, float * __restrict dst) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        dst[i + 0] += (float)acc[i + 0] * (xs * ws[i + 0]) + bp[i + 0];
+        dst[i + 1] += (float)acc[i + 1] * (xs * ws[i + 1]) + bp[i + 1];
+        dst[i + 2] += (float)acc[i + 2] * (xs * ws[i + 2]) + bp[i + 2];
+        dst[i + 3] += (float)acc[i + 3] * (xs * ws[i + 3]) + bp[i + 3];
+    }
+    for (; i < n; i++) dst[i] += (float)acc[i] * (xs * ws[i]) + bp[i];
+}
+
+IRAM_ATTR void dequant_asym_bias_n(const int32_t * __restrict acc, const float * __restrict ws,
+                                   const float * __restrict rs, const float * __restrict bp,
+                                   float xs, float xm, int n, float * __restrict dst) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        dst[i + 0] = (float)acc[i + 0] * (xs * ws[i + 0]) + xm * rs[i + 0] + bp[i + 0];
+        dst[i + 1] = (float)acc[i + 1] * (xs * ws[i + 1]) + xm * rs[i + 1] + bp[i + 1];
+        dst[i + 2] = (float)acc[i + 2] * (xs * ws[i + 2]) + xm * rs[i + 2] + bp[i + 2];
+        dst[i + 3] = (float)acc[i + 3] * (xs * ws[i + 3]) + xm * rs[i + 3] + bp[i + 3];
+    }
+    for (; i < n; i++) dst[i] = (float)acc[i] * (xs * ws[i]) + xm * rs[i] + bp[i];
+}
+
+IRAM_ATTR void dequant_asym_add_n(const int32_t * __restrict acc, const float * __restrict ws,
+                                  const float * __restrict rs, const float * __restrict bp,
+                                  float xs, float xm, int n, float * __restrict dst) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        dst[i + 0] += (float)acc[i + 0] * (xs * ws[i + 0]) + xm * rs[i + 0] + bp[i + 0];
+        dst[i + 1] += (float)acc[i + 1] * (xs * ws[i + 1]) + xm * rs[i + 1] + bp[i + 1];
+        dst[i + 2] += (float)acc[i + 2] * (xs * ws[i + 2]) + xm * rs[i + 2] + bp[i + 2];
+        dst[i + 3] += (float)acc[i + 3] * (xs * ws[i + 3]) + xm * rs[i + 3] + bp[i + 3];
+    }
+    for (; i < n; i++) dst[i] += (float)acc[i] * (xs * ws[i]) + xm * rs[i] + bp[i];
+}
+
+IRAM_ATTR void dequant_gelu_minmax_n(const int32_t * __restrict acc, const float * __restrict ws,
+                                     const float * __restrict bp, float xs, int n,
+                                     const float * __restrict gtab, float * __restrict dst,
+                                     float &mn, float &mx) {
+    for (int i = 0; i < n; i += 4) {
+        float v0 = (float)acc[i + 0] * (xs * ws[i + 0]) + bp[i + 0];
+        float v1 = (float)acc[i + 1] * (xs * ws[i + 1]) + bp[i + 1];
+        float v2 = (float)acc[i + 2] * (xs * ws[i + 2]) + bp[i + 2];
+        float v3 = (float)acc[i + 3] * (xs * ws[i + 3]) + bp[i + 3];
+        if (v0 <= GeluLut::XMIN) v0 = 0.0f; else if (v0 < GeluLut::XMAX) v0 = gtab[(int)((v0 - GeluLut::XMIN) * GeluLut::INV_STEP + 0.5f)];
+        if (v1 <= GeluLut::XMIN) v1 = 0.0f; else if (v1 < GeluLut::XMAX) v1 = gtab[(int)((v1 - GeluLut::XMIN) * GeluLut::INV_STEP + 0.5f)];
+        if (v2 <= GeluLut::XMIN) v2 = 0.0f; else if (v2 < GeluLut::XMAX) v2 = gtab[(int)((v2 - GeluLut::XMIN) * GeluLut::INV_STEP + 0.5f)];
+        if (v3 <= GeluLut::XMIN) v3 = 0.0f; else if (v3 < GeluLut::XMAX) v3 = gtab[(int)((v3 - GeluLut::XMIN) * GeluLut::INV_STEP + 0.5f)];
+        dst[i + 0] = v0; dst[i + 1] = v1; dst[i + 2] = v2; dst[i + 3] = v3;
+        mn = std::fmin(mn, std::fmin(std::fmin(v0, v1), std::fmin(v2, v3)));
+        mx = std::fmax(mx, std::fmax(std::fmax(v0, v1), std::fmax(v2, v3)));
+    }
+}
+
+IRAM_ATTR void dequant_relu_minmax_n(const int32_t * __restrict acc, const float * __restrict ws,
+                                     const float * __restrict bp, float xs, int n,
+                                     float * __restrict dst, float &mn, float &mx) {
+    for (int i = 0; i < n; i += 4) {
+        float v0 = std::fmax(0.0f, (float)acc[i + 0] * (xs * ws[i + 0]) + bp[i + 0]);
+        float v1 = std::fmax(0.0f, (float)acc[i + 1] * (xs * ws[i + 1]) + bp[i + 1]);
+        float v2 = std::fmax(0.0f, (float)acc[i + 2] * (xs * ws[i + 2]) + bp[i + 2]);
+        float v3 = std::fmax(0.0f, (float)acc[i + 3] * (xs * ws[i + 3]) + bp[i + 3]);
+        dst[i + 0] = v0; dst[i + 1] = v1; dst[i + 2] = v2; dst[i + 3] = v3;
+        mn = std::fmin(mn, std::fmin(std::fmin(v0, v1), std::fmin(v2, v3)));
+        mx = std::fmax(mx, std::fmax(std::fmax(v0, v1), std::fmax(v2, v3)));
+    }
+}
+
+IRAM_ATTR void quantize_minmax_row_s8(const float * __restrict work, int N, float mn, float inv, int8_t * __restrict oq) {
+    for (int i = 0; i < N; i += 4) {
+        int q0 = (int)((work[i + 0] - mn) * inv + 0.5f) - 127;
+        int q1 = (int)((work[i + 1] - mn) * inv + 0.5f) - 127;
+        int q2 = (int)((work[i + 2] - mn) * inv + 0.5f) - 127;
+        int q3 = (int)((work[i + 3] - mn) * inv + 0.5f) - 127;
+        oq[i + 0] = (int8_t)(q0 > 127 ? 127 : (q0 < -127 ? -127 : q0));
+        oq[i + 1] = (int8_t)(q1 > 127 ? 127 : (q1 < -127 ? -127 : q1));
+        oq[i + 2] = (int8_t)(q2 > 127 ? 127 : (q2 < -127 ? -127 : q2));
+        oq[i + 3] = (int8_t)(q3 > 127 ? 127 : (q3 < -127 ? -127 : q3));
+    }
+}
+}  // namespace
+
+bool pie_is_enabled() { return g_pie_enabled; }
+void pie_set_enabled(bool en) { g_pie_enabled = en; }
+
+#if !(defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32P4)
+extern "C" void pie_gemv_s8_16(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16) {
+    gemv_s8_16_c(x_q, w_blk, k_chunks16, acc16);
+}
+extern "C" void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out) {
+    gemv_s8_16_multi_c(x_q, w_base, k_chunks16, n_blocks, acc_out);
+}
+#endif
+
+bool pie_self_test(bool verbose) {
+#if !(defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32P4)
+    g_pie_enabled = false;
+    if (verbose) std::printf("[PIE] host build: using C kernel\n");
+    return false;
+#else
+    const int ks[] = {1, 2, 3, 4, 12, 16, 40, 64};
+    alignas(16) int8_t x[1024];
+    auto *w = static_cast<int8_t *>(alloc_aligned(1024 * 16, true));
+    alignas(16) int32_t ref[16], got[16];
+    if (!w) return false;
+
+    uint32_t rng = 0x12345678u;
+    auto next_s8 = [&]() -> int8_t {
+        rng = rng * 1664525u + 1013904223u;
+        int v = (int)((rng >> 24) & 0xFF) - 128;
+        if (v < -127) v = -127;
+        return (int8_t)v;
+    };
+
+    bool ok = true;
+    for (int kc : ks) {
+        int K = kc * 16;
+        for (int i = 0; i < K; i++) x[i] = next_s8();
+        for (int i = 0; i < K * 16; i++) w[i] = next_s8();
+        gemv_s8_16_c(x, w, kc, ref);
+        pie_gemv_s8_16(x, w, kc, got);
+        for (int o = 0; o < 16; o++) {
+            if (ref[o] != got[o]) {
+                if (verbose) std::printf("[PIE] FAIL rand K=%d lane=%d ref=%ld got=%ld\n", K, o, (long)ref[o], (long)got[o]);
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+
+        for (int i = 0; i < K; i++) x[i] = (i & 1) ? 127 : -127;
+        for (int k = 0; k < K; k++)
+            for (int o = 0; o < 16; o++)
+                w[k * 16 + o] = ((o & 1) ? 1 : -1) * ((k & 1) ? 127 : -127);
+        gemv_s8_16_c(x, w, kc, ref);
+        pie_gemv_s8_16(x, w, kc, got);
+        for (int o = 0; o < 16; o++) {
+            if (ref[o] != got[o]) {
+                if (verbose) std::printf("[PIE] FAIL extreme K=%d lane=%d ref=%ld got=%ld\n", K, o, (long)ref[o], (long)got[o]);
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+    }
+
+    // multi-block カーネルのセルフテスト (k_chunks=3, n_blocks=8 / k_chunks=12, n_blocks=4)
+    if (ok) {
+        auto *wm = static_cast<int8_t *>(alloc_aligned(12 * 16 * 16 * 8, true));
+        alignas(16) int32_t ref_m[8 * 16], got_m[8 * 16];
+        if (!wm) ok = false;
+        if (ok) {
+            const int pairs[][2] = {{1, 4}, {3, 8}, {12, 4}};
+            for (auto &pr : pairs) {
+                int kc = pr[0], nb = pr[1];
+                int K = kc * 16;
+                for (int i = 0; i < K; i++) x[i] = next_s8();
+                for (int i = 0; i < nb * K * 16; i++) wm[i] = next_s8();
+                gemv_s8_16_multi_c(x, wm, kc, nb, ref_m);
+                pie_gemv_s8_16_multi(x, wm, kc, nb, got_m);
+                for (int o = 0; o < nb * 16; o++) {
+                    if (ref_m[o] != got_m[o]) {
+                        if (verbose) std::printf("[PIE] FAIL multi K=%d nb=%d o=%d ref=%ld got=%ld\n", K, nb, o, (long)ref_m[o], (long)got_m[o]);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+            free_aligned(wm);
+        }
+    }
+
+    free_aligned(w);
+    g_pie_enabled = ok;
+    if (verbose) std::printf("[PIE] self-test: %s\n", ok ? "PASS (PIE enabled)" : "FAIL (fallback to C)");
+    return ok;
+#endif
+}
+
+// ---------------------------------------------------------------- 標準行列積（L1 64KB ブロック化 + 残差加算融合対応）
+void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
+                      const int8_t *w_pack, const float *w_scale, const float *w_row_sum, const float *bias,
+                      int N, int N_pad, float *out, int out_stride,
+                      int8_t *staging_buf, size_t staging_bytes, bool add_to_out) {
+    const int k_chunks = K_pad / 16;
+    const int n_blocks = N_pad / 16;
+    const size_t block_bytes = (size_t)K_pad * 16;
+    const bool use_pie = g_pie_enabled;
+    const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
+
+    int max_tile_blocks = std::min(n_blocks, 64);
+    bool use_staging = (staging_buf != nullptr && staging_bytes >= block_bytes);
+    if (use_staging) {
+        int fit = (int)(staging_bytes / block_bytes);
+        max_tile_blocks = std::min(max_tile_blocks, std::max(1, fit));
+    }
+
+    auto &ks = kernel_scratch();
+    float *ws_sram = ks.ws;
+    float *rs_sram = ks.rs;
+    float *bp_sram = ks.bp;
+
+    // L1 D-Cache (64KB/core) に重みサブタイル (<= 32KB) を常駐させ、複数フレームで再利用する！
+    const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));
+    const int max_fchunk = (K_pad <= 256) ? 16 : ((K_pad <= 640) ? 8 : 4);
+    const int frame_chunk = balanced_chunk(T, max_fchunk);
+
+    for (int nb0 = 0; nb0 < n_blocks; nb0 += max_tile_blocks) {
+        int nb_cnt = std::min(max_tile_blocks, n_blocks - nb0);
+        int tile_o0 = nb0 * 16;
+        int tile_n = std::min(nb_cnt * 16, N - tile_o0);
+        const int8_t *w_base = w_pack + (size_t)nb0 * block_bytes;
+        if (use_staging) {
+            std::memcpy(staging_buf, w_base, (size_t)nb_cnt * block_bytes);
+            w_base = staging_buf;
+        }
+        std::memcpy(ws_sram, w_scale + tile_o0, (size_t)tile_n * sizeof(float));
+        if (use_asym) std::memcpy(rs_sram, w_row_sum + tile_o0, (size_t)tile_n * sizeof(float));
+        if (bias) std::memcpy(bp_sram, bias + tile_o0, (size_t)tile_n * sizeof(float));
+        else std::memset(bp_sram, 0, (size_t)tile_n * sizeof(float));
+
+        parallel_for_chunks(T, frame_chunk, [&](int t0, int t1) {
+            const int cnt = t1 - t0;
+            alignas(16) int8_t xq_batch[16 * 320];  // 5120 B (>= 16*256, 8*640, 4*1024)
+            alignas(16) int32_t acc_sub[16 * 16];   // 1024 B (最大 16 ブロック)
+            const bool batch_fits = ((size_t)cnt * K_pad <= sizeof(xq_batch));
+            if (batch_fits) {
+                std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
+            }
+
+            for (int bi0 = 0; bi0 < nb_cnt; bi0 += b_l1_tile) {
+                const int b_cnt = std::min(b_l1_tile, nb_cnt - bi0);
+                const int loc_o = bi0 * 16;
+                const int sub_n = std::min(b_cnt * 16, tile_n - loc_o);
+                const int8_t *w_sub = w_base + (size_t)bi0 * block_bytes;
+                const float *ws_p = ws_sram + loc_o;
+                const float *rs_p = rs_sram + loc_o;
+                const float *bp_p = bp_sram + loc_o;
+
+                for (int ti = 0; ti < cnt; ti++) {
+                    const int t = t0 + ti;
+                    const int8_t *xq = batch_fits ? (xq_batch + (size_t)ti * K_pad) : (x_q + (size_t)t * K_pad);
+                    const float xs = x_scale[t];
+                    const float xm = use_asym ? x_mid[t] : 0.0f;
+
+                    if (use_pie) pie_gemv_s8_16_multi(xq, w_sub, k_chunks, b_cnt, acc_sub);
+                    else gemv_s8_16_multi_c(xq, w_sub, k_chunks, b_cnt, acc_sub);
+
+                    float *dst = out + (size_t)t * out_stride + tile_o0 + loc_o;
+                    if (add_to_out) {
+                        if (use_asym) dequant_asym_add_n(acc_sub, ws_p, rs_p, bp_p, xs, xm, sub_n, dst);
+                        else dequant_sym_add_n(acc_sub, ws_p, bp_p, xs, sub_n, dst);
+                    } else {
+                        if (use_asym) dequant_asym_bias_n(acc_sub, ws_p, rs_p, bp_p, xs, xm, sub_n, dst);
+                        else dequant_sym_bias_n(acc_sub, ws_p, bp_p, xs, sub_n, dst);
+                    }
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- FFN 融合カーネル: MatMul + ReLU/GELU + 出力 int8 量子化
+// [T, 640] / [T, 1024] の fp32 テンソルを PSRAM に一切書かず、内部 SRAM 上で活性化＋量子化して直接 int8 出力する！
+void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
+                               const int8_t *w_pack, const float *w_scale, const float *w_row_sum, const float *bias,
+                               int N, ActKind act,
+                               int8_t *out_q, float *out_scale, float *out_mid,
+                               int8_t *staging_buf, size_t staging_bytes) {
+    const int k_chunks = K_pad / 16;
+    const int n_blocks = N / 16;
+    const size_t block_bytes = (size_t)K_pad * 16;
+    const size_t total_w_bytes = (size_t)n_blocks * block_bytes;
+    const bool use_pie = g_pie_enabled;
+    const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
+
+    // yomi linear1 (K=256, N=1024, ACT_RELU, 256 KB): 2 タイル融合パス
+    // Tile 0 (512 列) は半行のみ fp32 保存＋mn/mx 追跡、Tile 1 (512 列) は SRAM 上で ReLU 後に全 1024 列を一括 int8 量子化！
+    // → PSRAM 一時領域半減 ＋ 2 回目の並列パス丸ごと排除（PC・CoreP4X でビット完全一致）
+    const bool use_two_tile_relu = (act == ACT_RELU && !use_asym && N == 1024 && K_pad == 256);
+    if (use_two_tile_relu) {
+        constexpr int HALF_N = 512;
+        constexpr int HALF_BLK = HALF_N / 16;  // 32 blocks = 128 KB
+        const size_t half_w_bytes = (size_t)HALF_BLK * block_bytes;
+        const bool use_stg = (staging_buf != nullptr && staging_bytes >= half_w_bytes);
+        auto &ks = kernel_scratch();
+        float *ws_t = ks.ws;
+        float *bp_t = ks.bp;
+        float *tmp_half = static_cast<float *>(alloc_aligned((size_t)T * HALF_N * sizeof(float), false));
+        float *mn_arr_all = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
+        float *mx_arr_all = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
+        const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));  // 8 blocks = 32 KB
+        constexpr int FUSED_CHUNK = 4;
+        const int eff_fchunk = balanced_chunk(T, FUSED_CHUNK);
+
+        // Tile 0: columns 0..511
+        const int8_t *w0 = w_pack;
+        if (use_stg) { std::memcpy(staging_buf, w0, half_w_bytes); w0 = staging_buf; }
+        std::memcpy(ws_t, w_scale, HALF_N * sizeof(float));
+        if (bias) std::memcpy(bp_t, bias, HALF_N * sizeof(float));
+        else std::memset(bp_t, 0, HALF_N * sizeof(float));
+
+        parallel_for_chunks(T, eff_fchunk, [&](int t0, int t1) {
+            const int cnt = t1 - t0;
+            alignas(16) int8_t xq_batch[FUSED_CHUNK * 256];
+            alignas(16) int32_t acc_sub[8 * 16];
+            float mn_loc[FUSED_CHUNK], mx_loc[FUSED_CHUNK];
+            for (int ti = 0; ti < cnt; ti++) { mn_loc[ti] = 1e30f; mx_loc[ti] = -1e30f; }
+            std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
+
+            for (int bi0 = 0; bi0 < HALF_BLK; bi0 += b_l1_tile) {
+                const int b_cnt = std::min(b_l1_tile, HALF_BLK - bi0);
+                const int loc_o = bi0 * 16;
+                const int sub_n = b_cnt * 16;
+                const int8_t *w_sub = w0 + (size_t)bi0 * block_bytes;
+                for (int ti = 0; ti < cnt; ti++) {
+                    const int t = t0 + ti;
+                    if (use_pie) pie_gemv_s8_16_multi(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
+                    else gemv_s8_16_multi_c(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
+                    dequant_relu_minmax_n(acc_sub, ws_t + loc_o, bp_t + loc_o, x_scale[t], sub_n,
+                                          tmp_half + (size_t)t * HALF_N + loc_o, mn_loc[ti], mx_loc[ti]);
+                }
+            }
+            for (int ti = 0; ti < cnt; ti++) {
+                mn_arr_all[t0 + ti] = mn_loc[ti];
+                mx_arr_all[t0 + ti] = mx_loc[ti];
+            }
+        });
+
+        // Tile 1: columns 512..1023 → SRAM 上で ReLU 後に全 1024 列を一括非対称 int8 量子化
+        const int8_t *w1 = w_pack + half_w_bytes;
+        if (use_stg) { std::memcpy(staging_buf, w1, half_w_bytes); w1 = staging_buf; }
+        std::memcpy(ws_t, w_scale + HALF_N, HALF_N * sizeof(float));
+        if (bias) std::memcpy(bp_t, bias + HALF_N, HALF_N * sizeof(float));
+        else std::memset(bp_t, 0, HALF_N * sizeof(float));
+
+        parallel_for_chunks(T, eff_fchunk, [&](int t0, int t1) {
+            const int cnt = t1 - t0;
+            alignas(16) int8_t xq_batch[FUSED_CHUNK * 256];
+            alignas(16) int32_t acc_sub[8 * 16];
+            alignas(16) float work_hi[FUSED_CHUNK][HALF_N];  // 8 KB
+            alignas(16) int8_t oq_sram[N];                   // 1 KB
+            float mn_loc[FUSED_CHUNK], mx_loc[FUSED_CHUNK];
+            for (int ti = 0; ti < cnt; ti++) {
+                mn_loc[ti] = mn_arr_all[t0 + ti];
+                mx_loc[ti] = mx_arr_all[t0 + ti];
+            }
+            std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
+
+            for (int bi0 = 0; bi0 < HALF_BLK; bi0 += b_l1_tile) {
+                const int b_cnt = std::min(b_l1_tile, HALF_BLK - bi0);
+                const int loc_o = bi0 * 16;
+                const int sub_n = b_cnt * 16;
+                const int8_t *w_sub = w1 + (size_t)bi0 * block_bytes;
+                for (int ti = 0; ti < cnt; ti++) {
+                    const int t = t0 + ti;
+                    if (use_pie) pie_gemv_s8_16_multi(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
+                    else gemv_s8_16_multi_c(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
+                    dequant_relu_minmax_n(acc_sub, ws_t + loc_o, bp_t + loc_o, x_scale[t], sub_n,
+                                          work_hi[ti] + loc_o, mn_loc[ti], mx_loc[ti]);
+                }
+            }
+
+            for (int ti = 0; ti < cnt; ti++) {
+                const int t = t0 + ti;
+                float mn = mn_loc[ti], mx = mx_loc[ti];
+                float mid = 0.5f * (mn + mx);
+                float half = 0.5f * (mx - mn);
+                out_mid[t] = mid;
+                if (half < 1e-12f) {
+                    out_scale[t] = 1.0f;
+                    std::memset(out_q + (size_t)t * N, 0, (size_t)N);
+                } else {
+                    out_scale[t] = half / 127.0f;
+                    float inv = 127.0f / half;
+                    quantize_minmax_row_s8(tmp_half + (size_t)t * HALF_N, HALF_N, mn, inv, oq_sram);
+                    quantize_minmax_row_s8(work_hi[ti], HALF_N, mn, inv, oq_sram + HALF_N);
+                    std::memcpy(out_q + (size_t)t * N, oq_sram, (size_t)N);
+                }
+            }
+        });
+
+        free_aligned(mx_arr_all);
+        free_aligned(mn_arr_all);
+        free_aligned(tmp_half);
+        return;
+    }
+
+    // tts expand [640, 192] = 120 KB は省メモリモード (staging_buf==nullptr) でも L1/L2 キャッシュ経由で 1 パス完全融合！
+    const bool fits_single = (N <= 640 && K_pad <= 256);
+    if (!fits_single) {
+        // タイル分割が必要な場合は一時 fp32 経由（yomi linear1 は L~25 で小さいので ~100KB のみ）
+        float *tmp = static_cast<float *>(alloc_aligned((size_t)T * N * sizeof(float), false));
+        matmul_q8_packed(x_q, x_scale, x_mid, T, K_pad, w_pack, w_scale, w_row_sum, bias,
+                         N, N, tmp, N, staging_buf, staging_bytes, false);
+        const auto &glut = gelu_lut();
+        parallel_for_chunks(T, balanced_chunk(T, 16), [&](int t0, int t1) {
+            for (int t = t0; t < t1; t++) {
+                float *row = tmp + (size_t)t * N;
+                if (act == ACT_RELU) {
+                    for (int i = 0; i < N; i++) if (row[i] < 0.0f) row[i] = 0.0f;
+                } else if (act == ACT_GELU) {
+                    const float *gtab = glut.tab;
+                    for (int i = 0; i < N; i++) {
+                        float v = row[i];
+                        if (v <= GeluLut::XMIN) v = 0.0f;
+                        else if (v < GeluLut::XMAX) v = gtab[(int)((v - GeluLut::XMIN) * GeluLut::INV_STEP + 0.5f)];
+                        row[i] = v;
+                    }
+                }
+                out_scale[t] = quantize_row_asym_s8(row, N, N, out_q + (size_t)t * N, &out_mid[t]);
+            }
+        });
+        free_aligned(tmp);
+        return;
+    }
+
+    auto &ks = kernel_scratch();
+    float *ws_sram = ks.ws;
+    float *rs_sram = ks.rs;
+    float *bp_sram = ks.bp;
+
+    const bool use_stg = (staging_buf != nullptr && total_w_bytes <= staging_bytes);
+    const int8_t *w_base = w_pack;
+    if (use_stg) {
+        std::memcpy(staging_buf, w_pack, total_w_bytes);
+        w_base = staging_buf;
+    }
+    std::memcpy(ws_sram, w_scale, (size_t)N * sizeof(float));
+    if (use_asym) std::memcpy(rs_sram, w_row_sum, (size_t)N * sizeof(float));
+    if (bias) std::memcpy(bp_sram, bias, (size_t)N * sizeof(float));
+    else std::memset(bp_sram, 0, (size_t)N * sizeof(float));
+
+    const auto &glut = gelu_lut();
+    // L1 D-Cache ブロック化 (<= 32KB) + IRAM 配置ヘルパで 4 フレームずつ融合計算
+    const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));
+    constexpr int FUSED_CHUNK = 4;
+    const int eff_fchunk = balanced_chunk(T, FUSED_CHUNK);
+    parallel_for_chunks(T, eff_fchunk, [&](int t0, int t1) {
+        const int cnt = t1 - t0;
+        alignas(16) int8_t xq_batch[FUSED_CHUNK * 256];     // 1 KB
+        alignas(16) int32_t acc_sub[16 * 16];               // 1 KB
+        alignas(16) float work_batch[FUSED_CHUNK][640];     // 10 KB
+        alignas(16) int8_t oq_sram[640];                    // 0.6 KB
+        float mn_arr[FUSED_CHUNK], mx_arr[FUSED_CHUNK];
+        for (int ti = 0; ti < cnt; ti++) {
+            mn_arr[ti] = 1e30f;
+            mx_arr[ti] = -1e30f;
+        }
+        std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
+
+        const float *gtab = glut.tab;
+        for (int bi0 = 0; bi0 < n_blocks; bi0 += b_l1_tile) {
+            const int b_cnt = std::min(b_l1_tile, n_blocks - bi0);
+            const int loc_o = bi0 * 16;
+            const int sub_n = b_cnt * 16;
+            const int8_t *w_sub = w_base + (size_t)bi0 * block_bytes;
+            const float *ws_p = ws_sram + loc_o;
+            const float *rs_p = rs_sram + loc_o;
+            const float *bp_p = bp_sram + loc_o;
+
+            for (int ti = 0; ti < cnt; ti++) {
+                const int t = t0 + ti;
+                const float xs = x_scale[t];
+                const float xm = use_asym ? x_mid[t] : 0.0f;
+                if (use_pie) pie_gemv_s8_16_multi(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
+                else gemv_s8_16_multi_c(xq_batch + (size_t)ti * K_pad, w_sub, k_chunks, b_cnt, acc_sub);
+
+                float *dst = work_batch[ti] + loc_o;
+                float mn = mn_arr[ti], mx = mx_arr[ti];
+                if (act == ACT_GELU && !use_asym) {
+                    dequant_gelu_minmax_n(acc_sub, ws_p, bp_p, xs, sub_n, gtab, dst, mn, mx);
+                } else {
+                    for (int i = 0; i < sub_n; i++) {
+                        float v = (float)acc_sub[i] * (xs * ws_p[i]) + bp_p[i];
+                        if (use_asym) v += xm * rs_p[i];
+                        if (act == ACT_GELU) v = glut(v);
+                        else if (act == ACT_RELU) v = std::fmax(0.0f, v);
+                        dst[i] = v;
+                        mn = std::fmin(mn, v);
+                        mx = std::fmax(mx, v);
+                    }
+                }
+                mn_arr[ti] = mn;
+                mx_arr[ti] = mx;
+            }
+        }
+
+        // 各フレームを SRAM 上のまま非対称 int8 量子化して PSRAM へ一括書き出し
+        for (int ti = 0; ti < cnt; ti++) {
+            const int t = t0 + ti;
+            float mn = mn_arr[ti], mx = mx_arr[ti];
+            float mid = 0.5f * (mn + mx);
+            float half = 0.5f * (mx - mn);
+            out_mid[t] = mid;
+            if (half < 1e-12f) {
+                out_scale[t] = 1.0f;
+                std::memset(out_q + (size_t)t * N, 0, (size_t)N);
+            } else {
+                out_scale[t] = half / 127.0f;
+                float inv = 127.0f / half;
+                quantize_minmax_row_s8(work_batch[ti], N, mn, inv, oq_sram);
+                std::memcpy(out_q + (size_t)t * N, oq_sram, (size_t)N);
+            }
+        }
+    });
+}
+
+}  // namespace chibi

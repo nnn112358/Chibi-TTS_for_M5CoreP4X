@@ -1,0 +1,3 @@
+dependencies:
+  idf: ">=5.5"
+  m5stack/m5unified: ">=0.3.1"
