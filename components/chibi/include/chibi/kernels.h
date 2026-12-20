@@ -16,6 +16,7 @@ enum ActKind {
 
 // Aligned allocation helpers (32-byte aligned; on ESP32-P4, internal vs PSRAM)
 void *alloc_aligned(size_t bytes, bool prefer_internal = false);
+void *alloc_internal_only(size_t bytes);
 void free_aligned(void *ptr);
 
 // Per-utterance peak memory tracking (ESP32-P4)
@@ -39,6 +40,8 @@ float quantize_row_asym_s8(const float *x, int k, int k_pad, int8_t *q, float *o
 void gemv_s8_16_c(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16);
 void gemv_s8_16_multi_c(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out);
 void gemm_s8_16_mf_c(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out);
+void gemm_q4_grp_mf_c(const int8_t *x_q_base, const uint8_t *w_q4_grp, int x_stride, int g_chunks16, int n_frames, int32_t *acc_out);
+void unpack_q4_to_s8_c(const uint8_t *src_q4, int8_t *dst_s8, int n_vecs16);
 void fft_s16_stage_c(int16_t *z, const int16_t *tw, int N, int len, int shift);
 int  fft_s16_all_c(int16_t *z, const int16_t *tw_q15, const int16_t *tw_q14, int N, int init_ma);
 int  max_abs_s16_c(const int16_t *z, int n_elems);
@@ -47,6 +50,8 @@ extern "C" {
 void pie_gemv_s8_16(const int8_t *x_q, const int8_t *w_blk, int k_chunks16, int32_t *acc16);
 void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, int k_chunks16, int n_blocks, int32_t *acc_out);
 void pie_gemm_s8_16_mf(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out);
+void pie_gemm_q4_grp_mf(const int8_t *x_q_base, const uint8_t *w_q4_grp, int x_stride, int g_chunks16, int n_frames, int32_t *acc_out);
+void pie_unpack_q4_to_s8(const uint8_t *src_q4, int8_t *dst_s8, int n_vecs16);
 void pie_fft_s16_stage(int16_t *z, const int16_t *tw, int N, int len, int shift);
 int  pie_fft_s16_all(int16_t *z, const int16_t *tw_q15, const int16_t *tw_q14, int N, int init_ma);
 int  pie_max_abs_s16(const int16_t *z, int n_elems);
@@ -69,6 +74,32 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
 // Requires N <= 1024 and N == N_pad (multiple of 16).
 void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
                                const int8_t *w_pack, const float *w_scale, const float *w_row_sum, const float *bias,
+                               int N, ActKind act,
+                               int8_t *out_q, float *out_scale, float *out_mid,
+                               int8_t *staging_buf = nullptr, size_t staging_bytes = 0);
+
+// Q4_1 per-row packed matmul (group_size == K_pad, float32 scale[N_pad] + min[N_pad])
+void matmul_q4_row_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
+                          const uint8_t *w_pack, const float *w_scale, const float *w_min, const float *w_row_sum, const float *bias,
+                          int N, int N_pad, float *out, int out_stride,
+                          int8_t *staging_buf = nullptr, size_t staging_bytes = 0,
+                          bool add_to_out = false);
+
+void matmul_q4_row_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
+                                   const uint8_t *w_pack, const float *w_scale, const float *w_min, const float *w_row_sum, const float *bias,
+                                   int N, ActKind act,
+                                   int8_t *out_q, float *out_scale, float *out_mid,
+                                   int8_t *staging_buf = nullptr, size_t staging_bytes = 0);
+
+// Q4_1 group-packed matmul (G = 32 or 64, fp16 scale+min per 16-col group)
+void matmul_q4_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad, int group_size,
+                      const uint8_t *w_pack, const uint16_t *w_sm_f16, const float *w_row_sum, const float *bias,
+                      int N, int N_pad, float *out, int out_stride,
+                      int8_t *staging_buf = nullptr, size_t staging_bytes = 0,
+                      bool add_to_out = false);
+
+void matmul_q4_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad, int group_size,
+                               const uint8_t *w_pack, const uint16_t *w_sm_f16, const float *w_row_sum, const float *bias,
                                int N, ActKind act,
                                int8_t *out_q, float *out_scale, float *out_mid,
                                int8_t *staging_buf = nullptr, size_t staging_bytes = 0);

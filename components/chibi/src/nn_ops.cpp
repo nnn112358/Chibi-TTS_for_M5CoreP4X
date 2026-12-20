@@ -384,8 +384,6 @@ void linear_q8(const float *x, int T, const TensorView &w, const float *bias, fl
     const int N = (row_count < 0) ? w.rows : row_count;
     const int N_pad = align16(N);
     const int block_off = row_offset / 16;
-    const int8_t *w_ptr = w.i8() + (size_t)block_off * K_pad * 16;
-    const float *ws_ptr = w.scale + row_offset;
     const float *rs_ptr = (asym && w.row_sum) ? (w.row_sum + row_offset) : nullptr;
     const float *b_ptr = bias ? (bias + row_offset) : nullptr;
 
@@ -401,9 +399,30 @@ void linear_q8(const float *x, int T, const TensorView &w, const float *bias, fl
         }
     });
 
-    matmul_q8_packed(x_q.data(), x_s.data(), asym ? x_m.data() : nullptr, T, K_pad,
-                     w_ptr, ws_ptr, rs_ptr, b_ptr, N, N_pad,
-                     out, N, staging, staging_bytes, add_to_out);
+    if (w.dtype == DTYPE_Q4_PACKED && w.group_size == K_pad) {
+        const size_t blk_bytes = (size_t)K_pad * 8;
+        matmul_q4_row_packed(x_q.data(), x_s.data(), asym ? x_m.data() : nullptr, T, K_pad,
+                             w.u8() + (size_t)block_off * blk_bytes,
+                             w.scale + row_offset, w.scale + w.rows_pad + row_offset,
+                             rs_ptr, b_ptr, N, N_pad,
+                             out, N, staging, staging_bytes, add_to_out);
+    } else if (w.dtype == DTYPE_Q4_PACKED) {
+        const int G = w.group_size;
+        const int n_groups = K_pad / G;
+        const size_t blk_bytes = (size_t)n_groups * (size_t)G * 8;
+        const size_t blk_sm_u16 = (size_t)n_groups * 32;
+        matmul_q4_packed(x_q.data(), x_s.data(), asym ? x_m.data() : nullptr, T, K_pad, G,
+                         w.u8() + (size_t)block_off * blk_bytes,
+                         w.scale_f16() + (size_t)block_off * blk_sm_u16,
+                         rs_ptr, b_ptr, N, N_pad,
+                         out, N, staging, staging_bytes, add_to_out);
+    } else {
+        const int8_t *w_ptr = w.i8() + (size_t)block_off * K_pad * 16;
+        const float *ws_ptr = w.scale + row_offset;
+        matmul_q8_packed(x_q.data(), x_s.data(), asym ? x_m.data() : nullptr, T, K_pad,
+                         w_ptr, ws_ptr, rs_ptr, b_ptr, N, N_pad,
+                         out, N, staging, staging_bytes, add_to_out);
+    }
 }
 
 void conv1d_k3_q8(const float *x, int T, int in_c, const TensorView &w, const float *bias,

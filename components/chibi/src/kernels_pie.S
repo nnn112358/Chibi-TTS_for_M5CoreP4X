@@ -245,6 +245,9 @@ pie_gemm_s8_16_mf:
     .balign 16
 .Lpie_zero_s16:
     .hword 0, 0, 0, 0, 0, 0, 0, 0
+    .balign 16
+.Lpie_mask_0f:
+    .byte 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15
 
     .section .iram1.pie_fft_s16_stage, "ax", @progbits
     .option norvc
@@ -505,3 +508,143 @@ pie_fft_s16_all:
     addi    sp, sp, 64
     ret
     .size   pie_fft_s16_all, .-pie_fft_s16_all
+
+/* Q4_1 グループ (G = 32 or 64, 16 出力列パック) を PIE SIMD でスタック L1 上へ一発展開し、
+ * 連続 n_frames フレームを 16 MAC/命令で一括内積するカーネル。
+ *   a0: const int8_t *x_q_base  (16B aligned, フレーム 0 の対象グループ先頭)
+ *   a1: const uint8_t *w_q4_grp (16B aligned, g_chunks16 * 128 B: lo=k=2j, hi=k=2j+1)
+ *   a2: int x_stride            (K_pad bytes, 16 の倍数)
+ *   a3: int g_chunks16          (G / 16: 2 for G=32, 4 for G=64, max 4)
+ *   a4: int n_frames            (>= 1)
+ *   a5: int32_t *acc_out        (16B aligned, n_frames * 16 int32s)
+ *   使用レジスタ: q0, q1, q2, q4, q5, q7 (q3 不使用, esp.lp.setup 不使用)
+ */
+    .section .iram1.pie_gemm_q4_grp_mf, "ax", @progbits
+    .option norvc
+    .global pie_gemm_q4_grp_mf
+    .type   pie_gemm_q4_grp_mf, @function
+    .balign 4
+pie_gemm_q4_grp_mf:
+    blez    a4, .Lq4_ret_imm
+    blez    a3, .Lq4_ret_imm
+    addi    sp, sp, -1040
+    sw      s0, 1024(sp)
+    sw      s1, 1028(sp)
+
+    # Step 1: w_q4_grp (g_chunks16 * 8 × 16B) → sp[0 .. g_chunks16 * 256 - 1] (signed int8 0..15)
+    li      s1, 4
+    esp.movx.w.sar  s1                  # SAR = 4
+    la      s1, .Lpie_mask_0f
+    esp.vld.128.ip  q7, s1, 0           # q7 = {0x0F, ...}
+    mv      s0, sp                      # s0 = dst ptr (w_s8 in L1 stack)
+    slli    t0, a3, 3                   # t0 = g_chunks16 * 8 (16 for G=32, 32 for G=64)
+.Lq4_unp:
+    esp.vld.128.ip  q1, a1, 16          # load 16 packed bytes (rows 2j and 2j+1)
+    esp.andq        q4, q1, q7          # q4 = low nibble  (row 2j)
+    esp.vsr.u32     q5, q1              # >> 4
+    esp.andq        q5, q5, q7          # q5 = high nibble (row 2j+1)
+    esp.vst.128.ip  q4, s0, 16
+    esp.vst.128.ip  q5, s0, 16
+    addi    t0, t0, -1
+    bnez    t0, .Lq4_unp
+
+    # Step 2: n_frames × g_chunks16 フルスピード int8 PIE MAC (w_s8 は L1 常駐)
+    slli    t3, a3, 4                   # t3 = g_chunks16 * 16 = G bytes
+    sub     t3, a2, t3                  # t3 = x_stride - G (フレーム間オフセット)
+    addi    t2, a3, -1                  # t2 = g_chunks16 - 1
+
+.Lq4_frame:
+    esp.zero.qacc
+    mv      a1, sp                      # a1 = w_s8 base (L1 hot)
+    esp.vld.128.ip  q1, a1, 16
+    esp.vld.128.ip  q2, a1, 16
+    mv      t1, t2
+    beqz    t1, .Lq4_last
+
+.Lq4_chunk:
+    esp.vld.128.ip               q0, a0, 16
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 1
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 2
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 3
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 4
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 5
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 6
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 7
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 8
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 9
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 10
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 11
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 12
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 13
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 14
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 15
+    addi    t1, t1, -1
+    bnez    t1, .Lq4_chunk
+
+.Lq4_last:
+    esp.vld.128.ip               q0, a0, 16
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 0
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 1
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 2
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 3
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 4
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 5
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 6
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 7
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 8
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 9
+    esp.vsmulas.s8.qacc.ld.incp  q1, a1, q4, q0, 10
+    esp.vsmulas.s8.qacc.ld.incp  q2, a1, q5, q0, 11
+    esp.vsmulas.s8.qacc.ld.incp  q4, a1, q1, q0, 12
+    esp.vsmulas.s8.qacc.ld.incp  q5, a1, q2, q0, 13
+    esp.vsmulas.s8.qacc          q4, q0, 14
+    esp.vsmulas.s8.qacc          q5, q0, 15
+
+    esp.st.qacc.l.l.128.ip  a5, 16
+    esp.st.qacc.l.h.128.ip  a5, 16
+    esp.st.qacc.h.l.128.ip  a5, 16
+    esp.st.qacc.h.h.128.ip  a5, 16
+
+    add     a0, a0, t3
+    addi    a4, a4, -1
+    bnez    a4, .Lq4_frame
+
+    fence
+    lw      s0, 1024(sp)
+    lw      s1, 1028(sp)
+    addi    sp, sp, 1040
+.Lq4_ret_imm:
+    ret
+    .size   pie_gemm_q4_grp_mf, .-pie_gemm_q4_grp_mf
+
+/* Q4_1 パック配列 (n_vecs16 × 16 B) を PIE SIMD で符号付 int8 (0..15, n_vecs16 × 32 B) へ一括展開:
+ *   a0: const uint8_t *src_q4 (16B aligned)
+ *   a1: int8_t *dst_s8        (16B aligned)
+ *   a2: int n_vecs16          (>= 1)
+ *   使用レジスタ: q1, q4, q5, q7 (q3 不使用, esp.lp.setup 不使用)
+ */
+    .section .iram1.pie_unpack_q4_to_s8, "ax", @progbits
+    .option norvc
+    .global pie_unpack_q4_to_s8
+    .type   pie_unpack_q4_to_s8, @function
+    .balign 4
+pie_unpack_q4_to_s8:
+    blez    a2, .Luq4_done
+    li      a3, 4
+    esp.movx.w.sar  a3
+    la      a3, .Lpie_mask_0f
+    esp.vld.128.ip  q7, a3, 0
+.Luq4_loop:
+    esp.vld.128.ip  q1, a0, 16
+    esp.andq        q4, q1, q7
+    esp.vsr.u32     q5, q1
+    esp.andq        q5, q5, q7
+    esp.vst.128.ip  q4, a1, 16
+    esp.vst.128.ip  q5, a1, 16
+    addi    a2, a2, -1
+    bnez    a2, .Luq4_loop
+    fence
+.Luq4_done:
+    ret
+    .size   pie_unpack_q4_to_s8, .-pie_unpack_q4_to_s8

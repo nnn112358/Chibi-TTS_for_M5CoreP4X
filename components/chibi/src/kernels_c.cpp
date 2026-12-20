@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "chibi/kernels.h"
 #include "chibi/fast_math.h"
+#include "chibi/model_format.h"
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +73,20 @@ void *alloc_aligned(size_t bytes, bool prefer_internal) {
     return p;
 #else
     (void)prefer_internal;
+    void *p = nullptr;
+    if (posix_memalign(&p, 32, sz) != 0) return nullptr;
+    return p;
+#endif
+}
+
+void *alloc_internal_only(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    size_t sz = (bytes + 31) & ~size_t(31);
+#ifdef ESP_PLATFORM
+    void *p = heap_caps_aligned_alloc(32, sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    mem_sample_peak();
+    return p;
+#else
     void *p = nullptr;
     if (posix_memalign(&p, 32, sz) != 0) return nullptr;
     return p;
@@ -387,6 +402,37 @@ void gemm_s8_16_mf_c(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16
     }
 }
 
+void gemm_q4_grp_mf_c(const int8_t *x_q_base, const uint8_t *w_q4_grp, int x_stride, int g_chunks16, int n_frames, int32_t *acc_out) {
+    const int G = g_chunks16 * 16;
+    const int half_g = G / 2;
+    for (int f = 0; f < n_frames; f++) {
+        const int8_t *x = x_q_base + (size_t)f * x_stride;
+        int32_t acc[16] = {};
+        for (int j = 0; j < half_g; j++) {
+            const uint8_t *wp = w_q4_grp + (size_t)j * 16;
+            int32_t x0 = x[2 * j];
+            int32_t x1 = x[2 * j + 1];
+            for (int o = 0; o < 16; o++) {
+                uint8_t b = wp[o];
+                acc[o] += x0 * (int32_t)(b & 0x0Fu) + x1 * (int32_t)(b >> 4);
+            }
+        }
+        std::memcpy(acc_out + (size_t)f * 16, acc, sizeof(acc));
+    }
+}
+
+void unpack_q4_to_s8_c(const uint8_t *src_q4, int8_t *dst_s8, int n_vecs16) {
+    for (int v = 0; v < n_vecs16; v++) {
+        const uint8_t *s = src_q4 + (size_t)v * 16;
+        int8_t *d0 = dst_s8 + (size_t)v * 32;
+        int8_t *d1 = d0 + 16;
+        for (int o = 0; o < 16; o++) {
+            d0[o] = (int8_t)(s[o] & 0x0Fu);
+            d1[o] = (int8_t)(s[o] >> 4);
+        }
+    }
+}
+
 static inline int16_t sat_s16(int32_t v) {
     return (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
 }
@@ -559,6 +605,12 @@ extern "C" void pie_gemv_s8_16_multi(const int8_t *x_q, const int8_t *w_base, in
 extern "C" void pie_gemm_s8_16_mf(const int8_t *x_q_base, const int8_t *w_blk, int k_chunks16, int n_frames, int32_t *acc_out) {
     gemm_s8_16_mf_c(x_q_base, w_blk, k_chunks16, n_frames, acc_out);
 }
+extern "C" void pie_gemm_q4_grp_mf(const int8_t *x_q_base, const uint8_t *w_q4_grp, int x_stride, int g_chunks16, int n_frames, int32_t *acc_out) {
+    gemm_q4_grp_mf_c(x_q_base, w_q4_grp, x_stride, g_chunks16, n_frames, acc_out);
+}
+extern "C" void pie_unpack_q4_to_s8(const uint8_t *src_q4, int8_t *dst_s8, int n_vecs16) {
+    unpack_q4_to_s8_c(src_q4, dst_s8, n_vecs16);
+}
 extern "C" void pie_fft_s16_stage(int16_t *z, const int16_t *tw, int N, int len, int shift) {
     fft_s16_stage_c(z, tw, N, len, shift);
 }
@@ -674,6 +726,47 @@ bool pie_self_test(bool verbose) {
             }
             free_aligned(xm);
         }
+    }
+
+    // Q4_1 グループマルチフレームカーネル (pie_gemm_q4_grp_mf) のセルフテスト (G=32, G=64)
+    if (ok) {
+        auto *xm = static_cast<int8_t *>(alloc_aligned(16 * 256, true));
+        auto *wq4 = static_cast<uint8_t *>(alloc_aligned(64 * 8, true));
+        alignas(16) int32_t ref_q[16 * 16], got_q[16 * 16];
+        if (!xm || !wq4) {
+            ok = false;
+        } else {
+            const int cfgs[][3] = {{2, 1, 256}, {2, 11, 192}, {4, 7, 256}, {4, 16, 256}};
+            for (auto &cf : cfgs) {
+                int gc = cf[0], nf = cf[1], xst = cf[2];
+                for (int i = 0; i < nf * xst; i++) xm[i] = next_s8();
+                for (int i = 0; i < gc * 128; i++) wq4[i] = (uint8_t)next_s8();
+                gemm_q4_grp_mf_c(xm, wq4, xst, gc, nf, ref_q);
+                pie_gemm_q4_grp_mf(xm, wq4, xst, gc, nf, got_q);
+                for (int o = 0; o < nf * 16; o++) {
+                    if (ref_q[o] != got_q[o]) {
+                        if (verbose) std::printf("[PIE] FAIL q4 gc=%d nf=%d o=%d ref=%ld got=%ld\n", gc, nf, o, (long)ref_q[o], (long)got_q[o]);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+            if (verbose && ok) std::printf("[PIE] gemm_q4_grp_mf (G=32,64): max_diff=0\n");
+            if (ok) {
+                alignas(16) int8_t uref[1024], ugot[1024];
+                unpack_q4_to_s8_c(wq4, uref, 32);
+                pie_unpack_q4_to_s8(wq4, ugot, 32);
+                if (std::memcmp(uref, ugot, 1024) != 0) {
+                    if (verbose) std::printf("[PIE] FAIL unpack_q4_to_s8\n");
+                    ok = false;
+                } else if (verbose) {
+                    std::printf("[PIE] unpack_q4_to_s8: max_diff=0\n");
+                }
+            }
+        }
+        free_aligned(xm);
+        free_aligned(wq4);
     }
 
     // PIE s16 FFT ステージ + max_abs セルフテスト (shift=0, 1)
@@ -1124,6 +1217,551 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
             }
         }
     });
+}
+
+// ---------------------------------------------------------------- Q4_1 グループ量子化行列積（G = 32 / 64, PIE L1 展開 + マルチフレーム内積）
+namespace {
+IRAM_ATTR void compute_xsum_groups(const int8_t * __restrict x_q, int T, int K_pad, int group_size,
+                                   int32_t * __restrict xsum_grp) {
+    const int n_groups = K_pad / group_size;
+    for (int t = 0; t < T; t++) {
+        const int8_t *xr = x_q + (size_t)t * K_pad;
+        int32_t *dst = xsum_grp + (size_t)t * n_groups;
+        for (int g = 0; g < n_groups; g++) {
+            const int8_t *xg = xr + (size_t)g * group_size;
+            int32_t s = 0;
+            for (int j = 0; j < group_size; j += 4) {
+                s += (int32_t)xg[j + 0] + (int32_t)xg[j + 1] + (int32_t)xg[j + 2] + (int32_t)xg[j + 3];
+            }
+            dst[g] = s;
+        }
+    }
+}
+
+IRAM_ATTR void q4_accum_group(const int32_t * __restrict acc_mf, const float * __restrict sc, const float * __restrict mn,
+                              const int32_t * __restrict xsum_grp, int n_groups, int g, int cnt,
+                              float (* __restrict sum_blk)[16]) {
+    for (int ti = 0; ti < cnt; ti++) {
+        const int32_t *ap = acc_mf + (size_t)ti * 16;
+        const float xg = (float)xsum_grp[(size_t)ti * n_groups + g];
+        float *sp = sum_blk[ti];
+        for (int o = 0; o < 16; o += 4) {
+            sp[o + 0] += (float)ap[o + 0] * sc[o + 0] + xg * mn[o + 0];
+            sp[o + 1] += (float)ap[o + 1] * sc[o + 1] + xg * mn[o + 1];
+            sp[o + 2] += (float)ap[o + 2] * sc[o + 2] + xg * mn[o + 2];
+            sp[o + 3] += (float)ap[o + 3] * sc[o + 3] + xg * mn[o + 3];
+        }
+    }
+}
+}  // namespace
+
+void matmul_q4_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad, int group_size,
+                      const uint8_t *w_pack, const uint16_t *w_sm_f16, const float *w_row_sum, const float *bias,
+                      int N, int N_pad, float *out, int out_stride,
+                      int8_t * /*staging_buf*/, size_t /*staging_bytes*/, bool add_to_out) {
+    const int n_blocks = N_pad / 16;
+    const int n_groups = K_pad / group_size;
+    const int g_chunks = group_size / 16;
+    const size_t grp_bytes = (size_t)group_size * 8;   // 16 cols * (G/2) bytes
+    const size_t blk_bytes = (size_t)n_groups * grp_bytes;
+    const size_t blk_sm_u16 = (size_t)n_groups * 32;   // [n_groups][2][16] fp16
+    const bool use_pie = g_pie_enabled;
+    const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
+
+    int32_t xsum_stack[1024];
+    int32_t *xsum_heap = nullptr;
+    int32_t *xsum_grp = xsum_stack;
+    if ((size_t)T * n_groups > 1024) {
+        xsum_heap = static_cast<int32_t *>(alloc_aligned((size_t)T * n_groups * sizeof(int32_t), false));
+        xsum_grp = xsum_heap;
+    }
+    compute_xsum_groups(x_q, T, K_pad, group_size, xsum_grp);
+
+    auto run_block_range = [&](int t0, int cnt, int b0, int b1) {
+        alignas(16) int32_t acc_mf[16 * 16];
+        alignas(16) float sum_blk[16][16];
+        float sc[16], mn[16];
+        const int8_t *xq_t0 = x_q + (size_t)t0 * K_pad;
+        const int32_t *xs_t0 = xsum_grp + (size_t)t0 * n_groups;
+
+        for (int bi = b0; bi < b1; bi++) {
+            const int o0 = bi * 16;
+            const int sub_n = std::min(16, N - o0);
+            const uint8_t *w_blk = w_pack + (size_t)bi * blk_bytes;
+            const uint16_t *sm_blk = w_sm_f16 + (size_t)bi * blk_sm_u16;
+            std::memset(sum_blk, 0, (size_t)cnt * 16 * sizeof(float));
+
+            for (int g = 0; g < n_groups; g++) {
+                const uint16_t *sm_g = sm_blk + (size_t)g * 32;
+                for (int o = 0; o < 16; o++) {
+                    sc[o] = fp16_to_f32(sm_g[o]);
+                    mn[o] = fp16_to_f32(sm_g[16 + o]);
+                }
+                if (use_pie) pie_gemm_q4_grp_mf(xq_t0 + (size_t)g * group_size, w_blk + (size_t)g * grp_bytes, K_pad, g_chunks, cnt, acc_mf);
+                else gemm_q4_grp_mf_c(xq_t0 + (size_t)g * group_size, w_blk + (size_t)g * grp_bytes, K_pad, g_chunks, cnt, acc_mf);
+                q4_accum_group(acc_mf, sc, mn, xs_t0, n_groups, g, cnt, sum_blk);
+            }
+
+            const float *rs_p = use_asym ? (w_row_sum + o0) : nullptr;
+            const float *bp_p = bias ? (bias + o0) : nullptr;
+            for (int ti = 0; ti < cnt; ti++) {
+                const int t = t0 + ti;
+                const float xs = x_scale[t];
+                const float xm = use_asym ? x_mid[t] : 0.0f;
+                const float *sp = sum_blk[ti];
+                float *dst = out + (size_t)t * out_stride + o0;
+                if (add_to_out) {
+                    if (use_asym) {
+                        for (int o = 0; o < sub_n; o++) dst[o] += sp[o] * xs + xm * rs_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    } else {
+                        for (int o = 0; o < sub_n; o++) dst[o] += sp[o] * xs + (bp_p ? bp_p[o] : 0.0f);
+                    }
+                } else {
+                    if (use_asym) {
+                        for (int o = 0; o < sub_n; o++) dst[o] = sp[o] * xs + xm * rs_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    } else {
+                        for (int o = 0; o < sub_n; o++) dst[o] = sp[o] * xs + (bp_p ? bp_p[o] : 0.0f);
+                    }
+                }
+            }
+        }
+    };
+
+    // 小 T (T <= 16: yomi encoder 等) は出力チャネル方向 (N) 2 分割で重み読込をさらに半減
+    if (T <= 16 && n_blocks >= 8 && g_num_threads > 1) {
+        int mid_b = ((n_blocks / 2) + 1) & ~1;
+        if (mid_b >= n_blocks) mid_b = n_blocks / 2;
+        parallel_pair([&]() { run_block_range(0, T, 0, mid_b); },
+                      [&]() { run_block_range(0, T, mid_b, n_blocks); });
+    } else {
+        const int fchunk = balanced_chunk(T, 16);
+        parallel_for_chunks(T, fchunk, [&](int t0, int t1) {
+            run_block_range(t0, t1 - t0, 0, n_blocks);
+        });
+    }
+
+    if (xsum_heap) free_aligned(xsum_heap);
+}
+void matmul_q4_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad, int group_size,
+                               const uint8_t *w_pack, const uint16_t *w_sm_f16, const float *w_row_sum, const float *bias,
+                               int N, ActKind act,
+                               int8_t *out_q, float *out_scale, float *out_mid,
+                               int8_t *staging_buf, size_t staging_bytes) {
+    const int n_blocks = N / 16;
+    const int n_groups = K_pad / group_size;
+    const int g_chunks = group_size / 16;
+    const size_t grp_bytes = (size_t)group_size * 8;
+    const size_t blk_bytes = (size_t)n_groups * grp_bytes;
+    const size_t blk_sm_u16 = (size_t)n_groups * 32;
+    const bool use_pie = g_pie_enabled;
+    const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
+
+    // N > 640 (yomi linear1 N=1024): 16 フレーム高償却 Q4 GEMM → 2 コア並列 ReLU/GELU + 非対称量子化
+    if (N > 640) {
+        float *tmp = static_cast<float *>(alloc_aligned((size_t)T * N * sizeof(float), false));
+        matmul_q4_packed(x_q, x_scale, x_mid, T, K_pad, group_size, w_pack, w_sm_f16, w_row_sum, bias,
+                         N, N, tmp, N, staging_buf, staging_bytes, false);
+        const auto &glut = gelu_lut();
+        parallel_for_chunks(T, balanced_chunk(T, 16), [&](int t0, int t1) {
+            alignas(16) int8_t oq_sram[1024];
+            for (int t = t0; t < t1; t++) {
+                float *row = tmp + (size_t)t * N;
+                float mn = 1e30f, mx = -1e30f;
+                if (act == ACT_RELU) {
+                    for (int i = 0; i < N; i += 4) {
+                        float v0 = std::fmax(0.0f, row[i + 0]);
+                        float v1 = std::fmax(0.0f, row[i + 1]);
+                        float v2 = std::fmax(0.0f, row[i + 2]);
+                        float v3 = std::fmax(0.0f, row[i + 3]);
+                        row[i + 0] = v0; row[i + 1] = v1; row[i + 2] = v2; row[i + 3] = v3;
+                        mn = std::fmin(mn, std::fmin(std::fmin(v0, v1), std::fmin(v2, v3)));
+                        mx = std::fmax(mx, std::fmax(std::fmax(v0, v1), std::fmax(v2, v3)));
+                    }
+                } else if (act == ACT_GELU) {
+                    const float *gtab = glut.tab;
+                    for (int i = 0; i < N; i++) {
+                        float v = row[i];
+                        if (v <= GeluLut::XMIN) v = 0.0f;
+                        else if (v < GeluLut::XMAX) v = gtab[(int)((v - GeluLut::XMIN) * GeluLut::INV_STEP + 0.5f)];
+                        row[i] = v;
+                        mn = std::fmin(mn, v);
+                        mx = std::fmax(mx, v);
+                    }
+                } else {
+                    for (int i = 0; i < N; i++) { mn = std::fmin(mn, row[i]); mx = std::fmax(mx, row[i]); }
+                }
+                float mid = 0.5f * (mn + mx);
+                float half = 0.5f * (mx - mn);
+                out_mid[t] = mid;
+                if (half < 1e-12f) {
+                    out_scale[t] = 1.0f;
+                    std::memset(out_q + (size_t)t * N, 0, (size_t)N);
+                } else {
+                    out_scale[t] = half / 127.0f;
+                    quantize_minmax_row_s8(row, N, mn, 127.0f / half, oq_sram);
+                    std::memcpy(out_q + (size_t)t * N, oq_sram, (size_t)N);
+                }
+            }
+        });
+        free_aligned(tmp);
+        return;
+    }
+
+    // N <= 640 (tts expand N=640): 1 パス完全 SRAM 融合 (PSRAM 中間 fp32 書き出しゼロ)
+    int32_t xsum_stack[1024];
+    int32_t *xsum_heap = nullptr;
+    int32_t *xsum_grp = xsum_stack;
+    if ((size_t)T * n_groups > 1024) {
+        xsum_heap = static_cast<int32_t *>(alloc_aligned((size_t)T * n_groups * sizeof(int32_t), false));
+        xsum_grp = xsum_heap;
+    }
+    compute_xsum_groups(x_q, T, K_pad, group_size, xsum_grp);
+
+    const auto &glut = gelu_lut();
+    const float *gtab = glut.tab;
+    constexpr int FUSED_CHUNK = 4;
+    const int eff_fchunk = balanced_chunk(T, FUSED_CHUNK);
+    parallel_for_chunks(T, eff_fchunk, [&](int t0, int t1) {
+        const int cnt = t1 - t0;
+        alignas(16) int32_t acc_mf[FUSED_CHUNK * 16];
+        alignas(16) float sum_blk[FUSED_CHUNK][16];
+        alignas(16) float work_batch[FUSED_CHUNK][640];  // 10 KB
+        alignas(16) int8_t oq_sram[640];
+        float sc[16], mn_g[16];
+        float mn_arr[FUSED_CHUNK], mx_arr[FUSED_CHUNK];
+        for (int ti = 0; ti < cnt; ti++) { mn_arr[ti] = 1e30f; mx_arr[ti] = -1e30f; }
+
+        const int8_t *xq_t0 = x_q + (size_t)t0 * K_pad;
+        const int32_t *xs_t0 = xsum_grp + (size_t)t0 * n_groups;
+
+        for (int bi = 0; bi < n_blocks; bi++) {
+            const int loc_o = bi * 16;
+            const uint8_t *w_blk = w_pack + (size_t)bi * blk_bytes;
+            const uint16_t *sm_blk = w_sm_f16 + (size_t)bi * blk_sm_u16;
+            std::memset(sum_blk, 0, (size_t)cnt * 16 * sizeof(float));
+
+            for (int g = 0; g < n_groups; g++) {
+                const uint16_t *sm_g = sm_blk + (size_t)g * 32;
+                for (int o = 0; o < 16; o++) {
+                    sc[o] = fp16_to_f32(sm_g[o]);
+                    mn_g[o] = fp16_to_f32(sm_g[16 + o]);
+                }
+                if (use_pie) pie_gemm_q4_grp_mf(xq_t0 + (size_t)g * group_size, w_blk + (size_t)g * grp_bytes, K_pad, g_chunks, cnt, acc_mf);
+                else gemm_q4_grp_mf_c(xq_t0 + (size_t)g * group_size, w_blk + (size_t)g * grp_bytes, K_pad, g_chunks, cnt, acc_mf);
+                q4_accum_group(acc_mf, sc, mn_g, xs_t0, n_groups, g, cnt, sum_blk);
+            }
+
+            const float *rs_p = use_asym ? (w_row_sum + loc_o) : nullptr;
+            const float *bp_p = bias ? (bias + loc_o) : nullptr;
+            for (int ti = 0; ti < cnt; ti++) {
+                const int t = t0 + ti;
+                const float xs = x_scale[t];
+                const float xm = use_asym ? x_mid[t] : 0.0f;
+                const float *sp = sum_blk[ti];
+                float *dst = work_batch[ti] + loc_o;
+                float mn = mn_arr[ti], mx = mx_arr[ti];
+                for (int o = 0; o < 16; o++) {
+                    float v = sp[o] * xs + (bp_p ? bp_p[o] : 0.0f);
+                    if (use_asym) v += xm * rs_p[o];
+                    if (act == ACT_GELU) {
+                        if (v <= GeluLut::XMIN) v = 0.0f;
+                        else if (v < GeluLut::XMAX) v = gtab[(int)((v - GeluLut::XMIN) * GeluLut::INV_STEP + 0.5f)];
+                    } else if (act == ACT_RELU) {
+                        v = std::fmax(0.0f, v);
+                    }
+                    dst[o] = v;
+                    mn = std::fmin(mn, v);
+                    mx = std::fmax(mx, v);
+                }
+                mn_arr[ti] = mn;
+                mx_arr[ti] = mx;
+            }
+        }
+
+        for (int ti = 0; ti < cnt; ti++) {
+            const int t = t0 + ti;
+            float mn = mn_arr[ti], mx = mx_arr[ti];
+            float mid = 0.5f * (mn + mx);
+            float half = 0.5f * (mx - mn);
+            out_mid[t] = mid;
+            if (half < 1e-12f) {
+                out_scale[t] = 1.0f;
+                std::memset(out_q + (size_t)t * N, 0, (size_t)N);
+            } else {
+                out_scale[t] = half / 127.0f;
+                quantize_minmax_row_s8(work_batch[ti], N, mn, 127.0f / half, oq_sram);
+                std::memcpy(out_q + (size_t)t * N, oq_sram, (size_t)N);
+            }
+        }
+    });
+    if (xsum_heap) free_aligned(xsum_heap);
+}
+
+// ---------------------------------------------------------------- Q4_1 per-row 量子化行列積（group_size == K_pad, 4.0 bit/param）
+// PIE ニブル展開 (2 KB → 4 KB L1) + 既存 4.5 GMAC/s pie_gemm_s8_16_mf をそのまま活用！
+namespace {
+IRAM_ATTR void compute_xsum_rows(const int8_t * __restrict x_q, const float * __restrict x_scale,
+                                 int T, int K_pad, float * __restrict xm_eff) {
+    for (int t = 0; t < T; t++) {
+        const int8_t *xr = x_q + (size_t)t * K_pad;
+        int32_t s = 0;
+        for (int k = 0; k < K_pad; k += 4) {
+            s += (int32_t)xr[k + 0] + (int32_t)xr[k + 1] + (int32_t)xr[k + 2] + (int32_t)xr[k + 3];
+        }
+        xm_eff[t] = x_scale[t] * (float)s;
+    }
+}
+
+IRAM_ATTR void q4_row_gemm_block(const int8_t * __restrict x_q_t0, const uint8_t * __restrict w_blk,
+                                 int K_pad, int cnt, bool use_pie, int32_t * __restrict acc_out) {
+    alignas(16) int8_t w_s8[4096];  // 256 * 16 B (L1 常駐)
+    if (K_pad <= 256) {
+        if (use_pie) {
+            pie_unpack_q4_to_s8(w_blk, w_s8, K_pad / 2);
+            pie_gemm_s8_16_mf(x_q_t0, w_s8, K_pad / 16, cnt, acc_out);
+        } else {
+            unpack_q4_to_s8_c(w_blk, w_s8, K_pad / 2);
+            gemm_s8_16_mf_c(x_q_t0, w_s8, K_pad / 16, cnt, acc_out);
+        }
+        return;
+    }
+    alignas(16) int8_t xq_sub[16 * 256];
+    alignas(16) int32_t acc_part[16 * 16];
+    std::memset(acc_out, 0, (size_t)cnt * 16 * sizeof(int32_t));
+    for (int k0 = 0; k0 < K_pad; k0 += 256) {
+        const int k_len = std::min(256, K_pad - k0);
+        for (int ti = 0; ti < cnt; ti++) {
+            std::memcpy(xq_sub + (size_t)ti * k_len, x_q_t0 + (size_t)ti * K_pad + k0, (size_t)k_len);
+        }
+        if (use_pie) {
+            pie_unpack_q4_to_s8(w_blk + (size_t)k0 * 8, w_s8, k_len / 2);
+            pie_gemm_s8_16_mf(xq_sub, w_s8, k_len / 16, cnt, acc_part);
+        } else {
+            unpack_q4_to_s8_c(w_blk + (size_t)k0 * 8, w_s8, k_len / 2);
+            gemm_s8_16_mf_c(xq_sub, w_s8, k_len / 16, cnt, acc_part);
+        }
+        for (int i = 0; i < cnt * 16; i += 4) {
+            acc_out[i + 0] += acc_part[i + 0];
+            acc_out[i + 1] += acc_part[i + 1];
+            acc_out[i + 2] += acc_part[i + 2];
+            acc_out[i + 3] += acc_part[i + 3];
+        }
+    }
+}
+}  // namespace
+
+void matmul_q4_row_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
+                          const uint8_t *w_pack, const float *w_scale, const float *w_min, const float *w_row_sum, const float *bias,
+                          int N, int N_pad, float *out, int out_stride,
+                          int8_t * /*staging_buf*/, size_t /*staging_bytes*/, bool add_to_out) {
+    const int n_blocks = N_pad / 16;
+    const size_t blk_bytes = (size_t)K_pad * 8;
+    const bool use_pie = g_pie_enabled;
+    const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
+
+    float xm_eff_stack[512];
+    float *xm_eff_heap = nullptr;
+    float *xm_eff = xm_eff_stack;
+    if (T > 512) {
+        xm_eff_heap = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
+        xm_eff = xm_eff_heap;
+    }
+    compute_xsum_rows(x_q, x_scale, T, K_pad, xm_eff);
+
+    auto run_range = [&](int t0, int cnt, int b0, int b1) {
+        alignas(16) int32_t acc_mf[16 * 16];
+        const int8_t *xq_t0 = x_q + (size_t)t0 * K_pad;
+        for (int bi = b0; bi < b1; bi++) {
+            const int o0 = bi * 16;
+            const int sub_n = std::min(16, N - o0);
+            const uint8_t *w_blk = w_pack + (size_t)bi * blk_bytes;
+            q4_row_gemm_block(xq_t0, w_blk, K_pad, cnt, use_pie, acc_mf);
+
+            const float *ws_p = w_scale + o0;
+            const float *wm_p = w_min + o0;
+            const float *rs_p = use_asym ? (w_row_sum + o0) : nullptr;
+            const float *bp_p = bias ? (bias + o0) : nullptr;
+            for (int ti = 0; ti < cnt; ti++) {
+                const int t = t0 + ti;
+                const float xs = x_scale[t];
+                const float xme = xm_eff[t];
+                const float xm = use_asym ? x_mid[t] : 0.0f;
+                const int32_t *ap = acc_mf + (size_t)ti * 16;
+                float *dst = out + (size_t)t * out_stride + o0;
+                if (add_to_out) {
+                    if (use_asym) {
+                        for (int o = 0; o < sub_n; o++)
+                            dst[o] += (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + xm * rs_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    } else {
+                        for (int o = 0; o < sub_n; o++)
+                            dst[o] += (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    }
+                } else {
+                    if (use_asym) {
+                        for (int o = 0; o < sub_n; o++)
+                            dst[o] = (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + xm * rs_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    } else {
+                        for (int o = 0; o < sub_n; o++)
+                            dst[o] = (float)ap[o] * (xs * ws_p[o]) + xme * wm_p[o] + (bp_p ? bp_p[o] : 0.0f);
+                    }
+                }
+            }
+        }
+    };
+
+    if (T <= 16 && n_blocks >= 8 && g_num_threads > 1) {
+        int mid_b = ((n_blocks / 2) + 1) & ~1;
+        if (mid_b >= n_blocks) mid_b = n_blocks / 2;
+        parallel_pair([&]() { run_range(0, T, 0, mid_b); },
+                      [&]() { run_range(0, T, mid_b, n_blocks); });
+    } else {
+        const int fchunk = balanced_chunk(T, 16);
+        parallel_for_chunks(T, fchunk, [&](int t0, int t1) {
+            run_range(t0, t1 - t0, 0, n_blocks);
+        });
+    }
+    if (xm_eff_heap) free_aligned(xm_eff_heap);
+}
+
+void matmul_q4_row_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T, int K_pad,
+                                   const uint8_t *w_pack, const float *w_scale, const float *w_min, const float *w_row_sum, const float *bias,
+                                   int N, ActKind act,
+                                   int8_t *out_q, float *out_scale, float *out_mid,
+                                   int8_t * /*staging_buf*/, size_t /*staging_bytes*/) {
+    const size_t blk_bytes = (size_t)K_pad * 8;
+    const bool use_pie = g_pie_enabled;
+    const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
+
+    float xm_eff_stack[512];
+    float *xm_eff_heap = nullptr;
+    float *xm_eff = xm_eff_stack;
+    if (T > 512) {
+        xm_eff_heap = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
+        xm_eff = xm_eff_heap;
+    }
+    compute_xsum_rows(x_q, x_scale, T, K_pad, xm_eff);
+
+    // yomi linear1 (N=1024, K=256, ACT_RELU): 2 タイル融合 SRAM パス（PSRAM 重み 50% 削減！）
+    if (act == ACT_RELU && !use_asym && N == 1024 && K_pad == 256) {
+        constexpr int HALF_N = 512;
+        constexpr int HALF_BLK = HALF_N / 16;
+        float *tmp_half = static_cast<float *>(alloc_aligned((size_t)T * HALF_N * sizeof(float), false));
+        float *mn_all = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
+        float *mx_all = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
+
+        // Tile 0: cols 0..511 (16 フレーム一括)
+        parallel_for_chunks(T, balanced_chunk(T, 16), [&](int t0, int t1) {
+            const int cnt = t1 - t0;
+            alignas(16) int32_t acc_mf[16 * 16];
+            float mn_loc[16], mx_loc[16];
+            for (int ti = 0; ti < cnt; ti++) { mn_loc[ti] = 1e30f; mx_loc[ti] = -1e30f; }
+            const int8_t *xq_t0 = x_q + (size_t)t0 * K_pad;
+
+            for (int bi = 0; bi < HALF_BLK; bi++) {
+                const int o0 = bi * 16;
+                q4_row_gemm_block(xq_t0, w_pack + (size_t)bi * blk_bytes, K_pad, cnt, use_pie, acc_mf);
+                const float *ws_p = w_scale + o0;
+                const float *wm_p = w_min + o0;
+                const float *bp_p = bias ? (bias + o0) : nullptr;
+                for (int ti = 0; ti < cnt; ti++) {
+                    const int t = t0 + ti;
+                    const float xs = x_scale[t], xme = xm_eff[t];
+                    const int32_t *ap = acc_mf + (size_t)ti * 16;
+                    float *dst = tmp_half + (size_t)t * HALF_N + o0;
+                    float mn = mn_loc[ti], mx = mx_loc[ti];
+                    for (int o = 0; o < 16; o += 4) {
+                        float v0 = std::fmax(0.0f, (float)ap[o + 0] * (xs * ws_p[o + 0]) + xme * wm_p[o + 0] + (bp_p ? bp_p[o + 0] : 0.0f));
+                        float v1 = std::fmax(0.0f, (float)ap[o + 1] * (xs * ws_p[o + 1]) + xme * wm_p[o + 1] + (bp_p ? bp_p[o + 1] : 0.0f));
+                        float v2 = std::fmax(0.0f, (float)ap[o + 2] * (xs * ws_p[o + 2]) + xme * wm_p[o + 2] + (bp_p ? bp_p[o + 2] : 0.0f));
+                        float v3 = std::fmax(0.0f, (float)ap[o + 3] * (xs * ws_p[o + 3]) + xme * wm_p[o + 3] + (bp_p ? bp_p[o + 3] : 0.0f));
+                        dst[o + 0] = v0; dst[o + 1] = v1; dst[o + 2] = v2; dst[o + 3] = v3;
+                        mn = std::fmin(mn, std::fmin(std::fmin(v0, v1), std::fmin(v2, v3)));
+                        mx = std::fmax(mx, std::fmax(std::fmax(v0, v1), std::fmax(v2, v3)));
+                    }
+                    mn_loc[ti] = mn; mx_loc[ti] = mx;
+                }
+            }
+            for (int ti = 0; ti < cnt; ti++) { mn_all[t0 + ti] = mn_loc[ti]; mx_all[t0 + ti] = mx_loc[ti]; }
+        });
+
+        // Tile 1: cols 512..1023 → SRAM 融合量子化
+        parallel_for_chunks(T, balanced_chunk(T, 4), [&](int t0, int t1) {
+            const int cnt = t1 - t0;
+            alignas(16) int32_t acc_mf[4 * 16];
+            alignas(16) float work_hi[4][HALF_N];  // 8 KB
+            alignas(16) int8_t oq_sram[1024];
+            float mn_loc[4], mx_loc[4];
+            for (int ti = 0; ti < cnt; ti++) { mn_loc[ti] = mn_all[t0 + ti]; mx_loc[ti] = mx_all[t0 + ti]; }
+            const int8_t *xq_t0 = x_q + (size_t)t0 * K_pad;
+
+            for (int bi = 0; bi < HALF_BLK; bi++) {
+                const int o0 = bi * 16;
+                const int go = HALF_N + o0;
+                q4_row_gemm_block(xq_t0, w_pack + (size_t)(HALF_BLK + bi) * blk_bytes, K_pad, cnt, use_pie, acc_mf);
+                const float *ws_p = w_scale + go;
+                const float *wm_p = w_min + go;
+                const float *bp_p = bias ? (bias + go) : nullptr;
+                for (int ti = 0; ti < cnt; ti++) {
+                    const int t = t0 + ti;
+                    const float xs = x_scale[t], xme = xm_eff[t];
+                    const int32_t *ap = acc_mf + (size_t)ti * 16;
+                    float *dst = work_hi[ti] + o0;
+                    float mn = mn_loc[ti], mx = mx_loc[ti];
+                    for (int o = 0; o < 16; o += 4) {
+                        float v0 = std::fmax(0.0f, (float)ap[o + 0] * (xs * ws_p[o + 0]) + xme * wm_p[o + 0] + (bp_p ? bp_p[o + 0] : 0.0f));
+                        float v1 = std::fmax(0.0f, (float)ap[o + 1] * (xs * ws_p[o + 1]) + xme * wm_p[o + 1] + (bp_p ? bp_p[o + 1] : 0.0f));
+                        float v2 = std::fmax(0.0f, (float)ap[o + 2] * (xs * ws_p[o + 2]) + xme * wm_p[o + 2] + (bp_p ? bp_p[o + 2] : 0.0f));
+                        float v3 = std::fmax(0.0f, (float)ap[o + 3] * (xs * ws_p[o + 3]) + xme * wm_p[o + 3] + (bp_p ? bp_p[o + 3] : 0.0f));
+                        dst[o + 0] = v0; dst[o + 1] = v1; dst[o + 2] = v2; dst[o + 3] = v3;
+                        mn = std::fmin(mn, std::fmin(std::fmin(v0, v1), std::fmin(v2, v3)));
+                        mx = std::fmax(mx, std::fmax(std::fmax(v0, v1), std::fmax(v2, v3)));
+                    }
+                    mn_loc[ti] = mn; mx_loc[ti] = mx;
+                }
+            }
+            for (int ti = 0; ti < cnt; ti++) {
+                const int t = t0 + ti;
+                float mn = mn_loc[ti], mx = mx_loc[ti];
+                float mid = 0.5f * (mn + mx);
+                float half = 0.5f * (mx - mn);
+                out_mid[t] = mid;
+                if (half < 1e-12f) {
+                    out_scale[t] = 1.0f;
+                    std::memset(out_q + (size_t)t * N, 0, (size_t)N);
+                } else {
+                    out_scale[t] = half / 127.0f;
+                    float inv = 127.0f / half;
+                    quantize_minmax_row_s8(tmp_half + (size_t)t * HALF_N, HALF_N, mn, inv, oq_sram);
+                    quantize_minmax_row_s8(work_hi[ti], HALF_N, mn, inv, oq_sram + HALF_N);
+                    std::memcpy(out_q + (size_t)t * N, oq_sram, (size_t)N);
+                }
+            }
+        });
+        free_aligned(mx_all);
+        free_aligned(mn_all);
+        free_aligned(tmp_half);
+        if (xm_eff_heap) free_aligned(xm_eff_heap);
+        return;
+    }
+
+    // 汎用フォールバック
+    float *tmp = static_cast<float *>(alloc_aligned((size_t)T * N * sizeof(float), false));
+    matmul_q4_row_packed(x_q, x_scale, x_mid, T, K_pad, w_pack, w_scale, w_min, w_row_sum, bias,
+                         N, N, tmp, N, nullptr, 0, false);
+    const auto &glut = gelu_lut();
+    parallel_for_chunks(T, balanced_chunk(T, 16), [&](int t0, int t1) {
+        for (int t = t0; t < t1; t++) {
+            float *row = tmp + (size_t)t * N;
+            if (act == ACT_RELU) {
+                for (int i = 0; i < N; i++) if (row[i] < 0.0f) row[i] = 0.0f;
+            } else if (act == ACT_GELU) {
+                for (int i = 0; i < N; i++) row[i] = glut(row[i]);
+            }
+            out_scale[t] = quantize_row_asym_s8(row, N, N, out_q + (size_t)t * N, &out_mid[t]);
+        }
+    });
+    free_aligned(tmp);
+    if (xm_eff_heap) free_aligned(xm_eff_heap);
 }
 
 }  // namespace chibi

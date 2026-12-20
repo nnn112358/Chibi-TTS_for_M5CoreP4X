@@ -162,8 +162,6 @@ template <int N> struct Fft {
     float c[N], s[N];      // W_N^k (k = 0..N-1)
     float win[N], win2[N]; // Hann 窓・二乗窓（75% 重複用）
     float win_sqrt[N];     // sqrt-Hann 窓 sin(pi*i/N)（50% 重複 COLA 高速モード用）
-    uint16_t perm[N];      // Radix-4 DIT 入力順: re[i] = X[perm[i]]
-    uint16_t inv_perm[N];  // 逆写像: inv_perm[perm[i]] = i
     uint16_t bitrev[N];    // Radix-2 ビット反転表 (PIE s16 FFT 用、自己逆写像)
     alignas(16) int16_t tw_q15[TW_ELEMS];  // ステージ連続 Q15 回転因子 (len=4..N/2)
     alignas(16) int16_t tw_q14[TW_ELEMS];  // ステージ連続 Q14 回転因子 (shift=1 用)
@@ -180,21 +178,6 @@ template <int N> struct Fft {
         }
         constexpr int BITS = (N == 512) ? 9 : 8;
         for (int i = 0; i < N; i++) {
-            int n = 0;
-            if constexpr (N == 512) {
-                n = ((i & 1) << 8) |
-                    (((i >> 1) & 3) << 6) |
-                    (((i >> 3) & 3) << 4) |
-                    (((i >> 5) & 3) << 2) |
-                    (((i >> 7) & 3) << 0);
-            } else {
-                n = (((i >> 0) & 3) << 6) |
-                    (((i >> 2) & 3) << 4) |
-                    (((i >> 4) & 3) << 2) |
-                    (((i >> 6) & 3) << 0);
-            }
-            perm[i] = (uint16_t)n;
-            inv_perm[n] = (uint16_t)i;
             int r = 0;
             for (int b = 0; b < BITS; b++) r = (r << 1) | ((i >> b) & 1);
             bitrev[i] = (uint16_t)r;

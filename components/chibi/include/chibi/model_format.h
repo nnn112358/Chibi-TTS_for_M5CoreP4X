@@ -4,6 +4,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace chibi {
 
@@ -17,6 +18,34 @@ constexpr uint32_t DTYPE_F32 = 0u;
 constexpr uint32_t DTYPE_Q8_PACKED = 1u;
 constexpr uint32_t DTYPE_Q8_ROW = 2u;
 constexpr uint32_t DTYPE_Q8_BLK32 = 3u;  // 埋め込み用: int8[rows, cols] + float32 scale[rows, cols/32]
+constexpr uint32_t DTYPE_Q4_PACKED = 4u; // Q4_1 パック: uint8[N/16, K/G, G/2, 16] + fp16[N/16, K/G, 2, 16] (scale, min)
+
+inline float fp16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
 
 struct OuterHeader {
     uint32_t magic;
@@ -61,12 +90,15 @@ struct TensorView {
     int cols = 0;
     int rows_pad = 0;
     int cols_pad = 0;
+    int group_size = 0;              // DTYPE_Q4_PACKED 用: グループ長 (32 or 64)
     const void *data = nullptr;
-    const float *scale = nullptr;
-    const float *row_sum = nullptr;  // Q8_PACKED 用: row_sum[n] = scale[n] * sum_k w_q[n, k]
+    const float *scale = nullptr;    // Q8: float32[N_pad], Q4_1: uint16_t fp16[N_pad/16, K_pad/G, 2, 16]
+    const float *row_sum = nullptr;  // Q8/Q4_1 用: row_sum[n] = sum_k dequant(w[n, k])
 
     const float *f32() const { return static_cast<const float *>(data); }
     const int8_t *i8() const { return static_cast<const int8_t *>(data); }
+    const uint8_t *u8() const { return static_cast<const uint8_t *>(data); }
+    const uint16_t *scale_f16() const { return reinterpret_cast<const uint16_t *>(scale); }
 };
 
 uint32_t crc32_ieee(const uint8_t *data, size_t len);

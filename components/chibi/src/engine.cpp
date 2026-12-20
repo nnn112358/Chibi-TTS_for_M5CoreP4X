@@ -53,7 +53,8 @@ ChibiTTS::ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes) : buf_(std::
     tensors_.reserve(hdr->num_tensors * 2);
     size_t total_row_sums = 0;
     for (uint32_t i = 0; i < hdr->num_tensors; i++) {
-        if (toc[i].dtype == DTYPE_Q8_PACKED) total_row_sums += toc[i].rows_pad;
+        if (toc[i].dtype == DTYPE_Q8_PACKED || toc[i].dtype == DTYPE_Q4_PACKED)
+            total_row_sums += toc[i].rows_pad;
     }
     row_sums_buf_ = static_cast<float *>(alloc_aligned(total_row_sums * sizeof(float), false));
     size_t rs_off = 0;
@@ -65,6 +66,7 @@ ChibiTTS::ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes) : buf_(std::
         tv.cols = (int)toc[i].cols;
         tv.rows_pad = (int)toc[i].rows_pad;
         tv.cols_pad = (int)toc[i].cols_pad;
+        tv.group_size = (tv.dtype == DTYPE_Q4_PACKED) ? (toc[i].reserved ? (int)toc[i].reserved : 32) : 0;
         tv.data = buf_.data + toc[i].data_offset;
         tv.scale = toc[i].scale_offset ? reinterpret_cast<const float *>(buf_.data + toc[i].scale_offset) : nullptr;
         if (tv.dtype == DTYPE_Q8_PACKED && row_sums_buf_) {
@@ -79,6 +81,68 @@ ChibiTTS::ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes) : buf_(std::
                     for (int o = 0; o < 16; o++) sums[o] += blk[k * 16 + o];
                 }
                 for (int o = 0; o < 16; o++) dst[nb * 16 + o] = (float)sums[o] * tv.scale[nb * 16 + o];
+            }
+            tv.row_sum = dst;
+        } else if (tv.dtype == DTYPE_Q4_PACKED && row_sums_buf_) {
+            float *dst = row_sums_buf_ + rs_off;
+            rs_off += tv.rows_pad;
+            const int n_blocks = tv.rows_pad / 16;
+            const int G = tv.group_size;
+            const uint8_t *wp = tv.u8();
+            if (G == tv.cols_pad) {
+                // per-row Q4_1: scale[0..rows_pad-1], min[rows_pad..2*rows_pad-1] (fp32)
+                const float *sc_all = tv.scale;
+                const float *mn_all = tv.scale + tv.rows_pad;
+                const size_t blk_bytes = (size_t)tv.cols_pad * 8;
+                for (int nb = 0; nb < n_blocks; nb++) {
+                    int32_t qsum[16] = {};
+                    const uint8_t *blk = wp + (size_t)nb * blk_bytes;
+                    for (int j = 0; j < tv.cols_pad / 2; j++) {
+                        int k0 = 2 * j, k1 = 2 * j + 1;
+                        const uint8_t *rowp = blk + (size_t)j * 16;
+                        if (k0 < tv.cols) {
+                            for (int o = 0; o < 16; o++) qsum[o] += (int32_t)(rowp[o] & 0x0Fu);
+                        }
+                        if (k1 < tv.cols) {
+                            for (int o = 0; o < 16; o++) qsum[o] += (int32_t)(rowp[o] >> 4);
+                        }
+                    }
+                    for (int o = 0; o < 16; o++) {
+                        dst[nb * 16 + o] = (float)qsum[o] * sc_all[nb * 16 + o] + (float)tv.cols * mn_all[nb * 16 + o];
+                    }
+                }
+            } else {
+                const int n_groups = tv.cols_pad / G;
+                const size_t grp_bytes = (size_t)G * 8;
+                const uint16_t *sm = tv.scale_f16();
+                for (int nb = 0; nb < n_blocks; nb++) {
+                    float rsum[16] = {};
+                    const uint8_t *blk = wp + (size_t)nb * n_groups * grp_bytes;
+                    const uint16_t *smb = sm + (size_t)nb * n_groups * 32;
+                    for (int g = 0; g < n_groups; g++) {
+                        const uint8_t *wg = blk + (size_t)g * grp_bytes;
+                        const uint16_t *smg = smb + (size_t)g * 32;
+                        int32_t qsum[16] = {};
+                        int k_base = g * G;
+                        int k_lim = std::min(G, tv.cols - k_base);
+                        for (int j = 0; j < G / 2; j++) {
+                            int k0 = 2 * j, k1 = 2 * j + 1;
+                            const uint8_t *rowp = wg + (size_t)j * 16;
+                            if (k0 < k_lim) {
+                                for (int o = 0; o < 16; o++) qsum[o] += (int32_t)(rowp[o] & 0x0Fu);
+                            }
+                            if (k1 < k_lim) {
+                                for (int o = 0; o < 16; o++) qsum[o] += (int32_t)(rowp[o] >> 4);
+                            }
+                        }
+                        for (int o = 0; o < 16; o++) {
+                            float sc = fp16_to_f32(smg[o]);
+                            float mn = fp16_to_f32(smg[16 + o]);
+                            rsum[o] += (float)qsum[o] * sc + (float)k_lim * mn;
+                        }
+                    }
+                    for (int o = 0; o < 16; o++) dst[nb * 16 + o] = rsum[o];
+                }
             }
             tv.row_sum = dst;
         }
@@ -136,11 +200,16 @@ ChibiTTS::ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes) : buf_(std::
 
     default_staging_bytes_ = sram_staging_bytes;
     low_memory_ = (sram_staging_bytes == 0);
-    chibi::set_low_memory(low_memory_);
     if (!low_memory_ && sram_staging_bytes > 0) {
-        staging_ = static_cast<int8_t *>(alloc_aligned(sram_staging_bytes, true));
-        if (staging_) staging_bytes_ = sram_staging_bytes;
+        size_t want = sram_staging_bytes;
+        staging_ = static_cast<int8_t *>(alloc_internal_only(want));
+        if (!staging_ && want > 64 * 1024) {
+            want = 64 * 1024;
+            staging_ = static_cast<int8_t *>(alloc_internal_only(want));
+        }
+        staging_bytes_ = staging_ ? want : 0;
     }
+    chibi::set_low_memory(low_memory_);
 
     (void)gelu_lut();
     (void)sincos_lut();
@@ -211,13 +280,13 @@ void ChibiTTS::set_low_memory(bool en) {
         }
         chibi::set_low_memory(true);
     } else {
-        // 断片化防止のため連続 128 KB の staging_ を先に確保してから LUT 群を内部 SRAM へ戻す
+        // 断片化防止のため内部 SRAM 専用で連続 128 KB の staging_ を先に確保（PSRAM へは絶対にフォールバックしない）
         size_t want = default_staging_bytes_;
         if (want > 0) {
-            staging_ = static_cast<int8_t *>(alloc_aligned(want, true));
+            staging_ = static_cast<int8_t *>(alloc_internal_only(want));
             if (!staging_ && want > 64 * 1024) {
                 want = 64 * 1024;
-                staging_ = static_cast<int8_t *>(alloc_aligned(want, true));
+                staging_ = static_cast<int8_t *>(alloc_internal_only(want));
             }
             staging_bytes_ = staging_ ? want : 0;
         }
@@ -280,14 +349,36 @@ Layer1 ChibiTTS::read(const std::u32string &sentence, std::u32string *reading,
             layer_norm_quant_sym(buf, T, C, tensor(np + ".weight").f32(), tensor(np + ".bias").f32(),
                                  norm_q.data(), norm_s.data());
             const auto &w1 = tensor(p + "linear1.weight");
-            matmul_q8_fused_act_quant(norm_q.data(), norm_s.data(), nullptr, T, w1.cols_pad,
-                                      w1.i8(), w1.scale, nullptr, tensor(p + "linear1.bias").f32(),
-                                      FF, ACT_RELU, ff_q.data(), ff_s.data(), ff_m.data(),
-                                      staging_, staging_bytes_);
+            if (w1.dtype == DTYPE_Q4_PACKED && w1.group_size == w1.cols_pad) {
+                matmul_q4_row_fused_act_quant(norm_q.data(), norm_s.data(), nullptr, T, w1.cols_pad,
+                                              w1.u8(), w1.scale, w1.scale + w1.rows_pad, nullptr, tensor(p + "linear1.bias").f32(),
+                                              FF, ACT_RELU, ff_q.data(), ff_s.data(), ff_m.data(),
+                                              staging_, staging_bytes_);
+            } else if (w1.dtype == DTYPE_Q4_PACKED) {
+                matmul_q4_fused_act_quant(norm_q.data(), norm_s.data(), nullptr, T, w1.cols_pad, w1.group_size,
+                                          w1.u8(), w1.scale_f16(), nullptr, tensor(p + "linear1.bias").f32(),
+                                          FF, ACT_RELU, ff_q.data(), ff_s.data(), ff_m.data(),
+                                          staging_, staging_bytes_);
+            } else {
+                matmul_q8_fused_act_quant(norm_q.data(), norm_s.data(), nullptr, T, w1.cols_pad,
+                                          w1.i8(), w1.scale, nullptr, tensor(p + "linear1.bias").f32(),
+                                          FF, ACT_RELU, ff_q.data(), ff_s.data(), ff_m.data(),
+                                          staging_, staging_bytes_);
+            }
             const auto &w2 = tensor(p + "linear2.weight");
-            matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, w2.cols_pad,
-                             w2.i8(), w2.scale, w2.row_sum, tensor(p + "linear2.bias").f32(),
-                             C, align16(C), buf, C, staging_, staging_bytes_, true);
+            if (w2.dtype == DTYPE_Q4_PACKED && w2.group_size == w2.cols_pad) {
+                matmul_q4_row_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, w2.cols_pad,
+                                     w2.u8(), w2.scale, w2.scale + w2.rows_pad, w2.row_sum, tensor(p + "linear2.bias").f32(),
+                                     C, align16(C), buf, C, staging_, staging_bytes_, true);
+            } else if (w2.dtype == DTYPE_Q4_PACKED) {
+                matmul_q4_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, w2.cols_pad, w2.group_size,
+                                 w2.u8(), w2.scale_f16(), w2.row_sum, tensor(p + "linear2.bias").f32(),
+                                 C, align16(C), buf, C, staging_, staging_bytes_, true);
+            } else {
+                matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, w2.cols_pad,
+                                 w2.i8(), w2.scale, w2.row_sum, tensor(p + "linear2.bias").f32(),
+                                 C, align16(C), buf, C, staging_, staging_bytes_, true);
+            }
         }
     };
 
@@ -403,15 +494,28 @@ void ChibiTTS::synthesize(const Layer1 &x_in, const Options &o, const Sink &sink
                                                tensor(p + "depthwise.weight"), tensor(p + "depthwise.bias").f32(),
                                                q_buf.data(), s_buf.data(), half_ffn ? 2 : 1, ph, half_rate_dw);
                 const auto &we = tensor(p + "expand.weight");
-                matmul_q8_fused_act_quant(q_buf.data(), s_buf.data(), nullptr, T_ffn, we.cols_pad,
-                                          we.i8(), we.scale, nullptr, tensor(p + "expand.bias").f32(),
-                                          FF, ACT_GELU, ff_q.data(), ff_s.data(), ff_m.data(),
-                                          staging_, staging_bytes_);
+                if (we.dtype == DTYPE_Q4_PACKED) {
+                    matmul_q4_fused_act_quant(q_buf.data(), s_buf.data(), nullptr, T_ffn, we.cols_pad, we.group_size,
+                                              we.u8(), we.scale_f16(), nullptr, tensor(p + "expand.bias").f32(),
+                                              FF, ACT_GELU, ff_q.data(), ff_s.data(), ff_m.data(),
+                                              staging_, staging_bytes_);
+                } else {
+                    matmul_q8_fused_act_quant(q_buf.data(), s_buf.data(), nullptr, T_ffn, we.cols_pad,
+                                              we.i8(), we.scale, nullptr, tensor(p + "expand.bias").f32(),
+                                              FF, ACT_GELU, ff_q.data(), ff_s.data(), ff_m.data(),
+                                              staging_, staging_bytes_);
+                }
                 const auto &wp = tensor(p + "project.weight");
                 if (half_ffn) {
-                    matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T_ffn, wp.cols_pad,
-                                     wp.i8(), wp.scale, wp.row_sum, tensor(p + "project.bias").f32(),
-                                     C, align16(C), ff_out_half.data(), C, staging_, staging_bytes_, false);
+                    if (wp.dtype == DTYPE_Q4_PACKED) {
+                        matmul_q4_packed(ff_q.data(), ff_s.data(), ff_m.data(), T_ffn, wp.cols_pad, wp.group_size,
+                                         wp.u8(), wp.scale_f16(), wp.row_sum, tensor(p + "project.bias").f32(),
+                                         C, align16(C), ff_out_half.data(), C, staging_, staging_bytes_, false);
+                    } else {
+                        matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T_ffn, wp.cols_pad,
+                                         wp.i8(), wp.scale, wp.row_sum, tensor(p + "project.bias").f32(),
+                                         C, align16(C), ff_out_half.data(), C, staging_, staging_bytes_, false);
+                    }
                     parallel_for_chunks(T, balanced_chunk(T, 32), [&](int t0, int t1) {
                         for (int t = t0; t < t1; t++) {
                             float *dst = buf + (size_t)t * C;
@@ -437,9 +541,15 @@ void ChibiTTS::synthesize(const Layer1 &x_in, const Options &o, const Sink &sink
                         }
                     });
                 } else {
-                    matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, wp.cols_pad,
-                                     wp.i8(), wp.scale, wp.row_sum, tensor(p + "project.bias").f32(),
-                                     C, align16(C), buf, C, staging_, staging_bytes_, true);
+                    if (wp.dtype == DTYPE_Q4_PACKED) {
+                        matmul_q4_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, wp.cols_pad, wp.group_size,
+                                         wp.u8(), wp.scale_f16(), wp.row_sum, tensor(p + "project.bias").f32(),
+                                         C, align16(C), buf, C, staging_, staging_bytes_, true);
+                    } else {
+                        matmul_q8_packed(ff_q.data(), ff_s.data(), ff_m.data(), T, wp.cols_pad,
+                                         wp.i8(), wp.scale, wp.row_sum, tensor(p + "project.bias").f32(),
+                                         C, align16(C), buf, C, staging_, staging_bytes_, true);
+                    }
                 }
             }
         }

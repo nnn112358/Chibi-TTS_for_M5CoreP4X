@@ -40,6 +40,7 @@ DTYPE_F32 = 0
 DTYPE_Q8_PACKED = 1
 DTYPE_Q8_ROW = 2
 DTYPE_Q8_BLK32 = 3
+DTYPE_Q4_PACKED = 4
 
 # Q8_BLK32 (32 要素ごと倍率の埋め込みテーブル: ルックアップのみで高速かつ高精度)
 Q8_ROW_TENSORS = {
@@ -113,6 +114,65 @@ def pack_q8(q: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, np.ndarray, i
     return packed, sp, n_pad, k_pad
 
 
+def pack_q4_1(w: np.ndarray, group_size: int = 0) -> tuple[np.ndarray, np.ndarray, int, int, int]:
+    """2D float32 [N, K] → Q4_1 packed uint8 + scale/min
+    - group_size == 0 (per-row): group_size = K_pad, scale/min は float32[2, N_pad] (scale, min)
+    - group_size in (32, 64):    scale/min は uint16(fp16)[N_pad/16, K_pad/G, 2, 16]
+    """
+    assert w.ndim == 2 and group_size in (0, 32, 64)
+    n, k = w.shape
+    n_pad = align16(n)
+    if group_size == 0:
+        k_pad = align16(k)
+        eff_g = k_pad
+        wp = np.zeros((n_pad, k_pad), dtype=np.float32)
+        wp[:n, :k] = w
+        mn = np.min(wp, axis=1)
+        mx = np.max(wp, axis=1)
+        mn[n:] = 0.0
+        mx[n:] = 0.0
+        sc = np.where(mx > mn, (mx - mn) / 15.0, 0.0).astype(np.float32)
+        mn = mn.astype(np.float32)
+        safe_sc = np.where(sc > 0.0, sc, 1.0)
+        q = np.where(
+            sc[:, None] > 0.0,
+            np.clip(np.rint((wp - mn[:, None]) / safe_sc[:, None]), 0, 15),
+            0,
+        ).astype(np.uint8)
+        q4 = q.reshape(n_pad // 16, 16, k_pad // 2, 2)
+        packed = np.ascontiguousarray((q4[..., 0] | (q4[..., 1] << 4)).transpose(0, 2, 1))
+        sm = np.ascontiguousarray(np.concatenate([sc, mn])).astype(np.float32)
+        return packed, sm, n_pad, k_pad, eff_g
+
+    k_pad = ((k + group_size - 1) // group_size) * group_size
+    n_groups = k_pad // group_size
+    wp = np.zeros((n_pad, k_pad), dtype=np.float32)
+    wp[:n, :k] = w
+
+    wb = wp.reshape(n_pad, n_groups, group_size)
+    mn = np.min(wb, axis=2)
+    mx = np.max(wb, axis=2)
+    mn_f16 = mn.astype(np.float16)
+    sc_f16 = np.where(mx > mn, (mx - mn) / 15.0, 0.0).astype(np.float16)
+
+    mn_f32 = mn_f16.astype(np.float32)
+    sc_f32 = sc_f16.astype(np.float32)
+    safe_sc = np.where(sc_f32 > 0.0, sc_f32, 1.0)
+    q = np.where(
+        sc_f32[..., None] > 0.0,
+        np.clip(np.rint((wb - mn_f32[..., None]) / safe_sc[..., None]), 0, 15),
+        0,
+    ).astype(np.uint8)
+
+    q5 = q.reshape(n_pad // 16, 16, n_groups, group_size // 2, 2)
+    packed = np.ascontiguousarray((q5[..., 0] | (q5[..., 1] << 4)).transpose(0, 2, 3, 1))
+
+    sc_blk = sc_f16.reshape(n_pad // 16, 16, n_groups).transpose(0, 2, 1)
+    mn_blk = mn_f16.reshape(n_pad // 16, 16, n_groups).transpose(0, 2, 1)
+    sm = np.ascontiguousarray(np.stack([sc_blk, mn_blk], axis=2)).view(np.uint16)
+    return packed, sm, n_pad, k_pad, group_size
+
+
 def make_config_tsv(tts_cfg: dict, yomi_cfg: dict) -> bytes:
     keep_tts = (
         "sample_rate", "hop", "f0_min", "f0_max", "synth_fft", "synth_hop",
@@ -132,7 +192,7 @@ def make_config_tsv(tts_cfg: dict, yomi_cfg: dict) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def build_model_bin(weights_dir: Path, out_path: Path, compress_level: int = 9):
+def build_model_bin(weights_dir: Path, out_path: Path, compress_level: int = 9, quant_mode: str = "q8"):
     tts_w = read_safetensors(weights_dir / "tts/model.safetensors")
     yomi_w = read_safetensors(weights_dir / "yomi/model.safetensors")
     tts_cfg = json.loads((weights_dir / "tts/config.json").read_text(encoding="utf-8"))
@@ -143,41 +203,60 @@ def build_model_bin(weights_dir: Path, out_path: Path, compress_level: int = 9):
     # slot.weight [6, 256] を expand.bias [1536] に足し込む
     yomi_w["expand.bias"] = yomi_w["expand.bias"] + yomi_w.pop("slot.weight").reshape(-1)
 
-    entries = []  # (name, dtype, rows, cols, rows_pad, cols_pad, data_bytes, scale_bytes)
+    entries = []  # (name, dtype, rows, cols, rows_pad, cols_pad, data_bytes, scale_bytes, reserved)
+
+    def q4_group_for(full_name: str) -> int | None:
+        if quant_mode == "q8":
+            return None
+        if full_name.startswith("y."):
+            return 0   # yomi: per-row Q4_1 (4.0 bit/param, 99.1% かな一致, int8 超えの高速性!)
+        if quant_mode == "q4" and full_name.startswith("t."):
+            return 32  # tts: G=32 Q4_1 (5.0 bit/param, chibi-runtime int4 相当)
+        return None
 
     def add_tensor(full_name: str, arr: np.ndarray):
         assert len(full_name.encode("utf-8")) < 64, f"name too long: {full_name}"
         if full_name.endswith("depthwise.weight"):
             # [C, 1, K] -> [C, K] F32
             w = np.ascontiguousarray(arr.reshape(arr.shape[0], arr.shape[-1]), dtype=np.float32)
-            entries.append((full_name, DTYPE_F32, w.shape[0], w.shape[1], w.shape[0], w.shape[1], w.tobytes(), b""))
+            entries.append((full_name, DTYPE_F32, w.shape[0], w.shape[1], w.shape[0], w.shape[1], w.tobytes(), b"", 0))
             return
         if full_name in ("t.duration.conv1.weight", "t.duration.conv2.weight"):
             # [out_ch, in_ch, 3] -> [out_ch, 3 * in_ch] (tap-major: [x[t-1], x[t], x[t+1]])
             w = np.ascontiguousarray(arr.transpose(0, 2, 1).reshape(arr.shape[0], -1), dtype=np.float32)
-            q, s = quantize_per_row(w)
-            packed, sp, npad, kpad = pack_q8(q, s)
-            entries.append((full_name, DTYPE_Q8_PACKED, w.shape[0], w.shape[1], npad, kpad, packed.tobytes(), sp.tobytes()))
+            g = q4_group_for(full_name)
+            if g is not None:
+                packed, sm, npad, kpad, eff_g = pack_q4_1(w, g)
+                entries.append((full_name, DTYPE_Q4_PACKED, w.shape[0], w.shape[1], npad, kpad, packed.tobytes(), sm.tobytes(), eff_g))
+            else:
+                q, s = quantize_per_row(w)
+                packed, sp, npad, kpad = pack_q8(q, s)
+                entries.append((full_name, DTYPE_Q8_PACKED, w.shape[0], w.shape[1], npad, kpad, packed.tobytes(), sp.tobytes(), 0))
             return
         if arr.ndim == 1:
             w = np.ascontiguousarray(arr, dtype=np.float32)
-            entries.append((full_name, DTYPE_F32, w.shape[0], 1, w.shape[0], 1, w.tobytes(), b""))
+            entries.append((full_name, DTYPE_F32, w.shape[0], 1, w.shape[0], 1, w.tobytes(), b"", 0))
             return
         assert arr.ndim == 2, f"unexpected shape {arr.shape} for {full_name}"
         if full_name in F32_2D_TENSORS:
             w = np.ascontiguousarray(arr, dtype=np.float32)
-            entries.append((full_name, DTYPE_F32, w.shape[0], w.shape[1], w.shape[0], w.shape[1], w.tobytes(), b""))
+            entries.append((full_name, DTYPE_F32, w.shape[0], w.shape[1], w.shape[0], w.shape[1], w.tobytes(), b"", 0))
         elif full_name in Q8_ROW_TENSORS:
             assert arr.shape[1] % 32 == 0, f"expected cols%32==0 for {full_name}: {arr.shape}"
             w32 = arr.reshape(arr.shape[0], arr.shape[1] // 32, 32)
             max_abs = np.max(np.abs(w32), axis=2)
             s = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float32)
             q = np.clip(np.rint(w32 / s[..., None]), -127, 127).astype(np.int8).reshape(arr.shape)
-            entries.append((full_name, DTYPE_Q8_BLK32, arr.shape[0], arr.shape[1], arr.shape[0], arr.shape[1], q.tobytes(), s.tobytes()))
+            entries.append((full_name, DTYPE_Q8_BLK32, arr.shape[0], arr.shape[1], arr.shape[0], arr.shape[1], q.tobytes(), s.tobytes(), 0))
         else:
-            q, s = quantize_per_row(arr)
-            packed, sp, npad, kpad = pack_q8(q, s)
-            entries.append((full_name, DTYPE_Q8_PACKED, arr.shape[0], arr.shape[1], npad, kpad, packed.tobytes(), sp.tobytes()))
+            g = q4_group_for(full_name)
+            if g is not None:
+                packed, sm, npad, kpad, eff_g = pack_q4_1(arr, g)
+                entries.append((full_name, DTYPE_Q4_PACKED, arr.shape[0], arr.shape[1], npad, kpad, packed.tobytes(), sm.tobytes(), eff_g))
+            else:
+                q, s = quantize_per_row(arr)
+                packed, sp, npad, kpad = pack_q8(q, s)
+                entries.append((full_name, DTYPE_Q8_PACKED, arr.shape[0], arr.shape[1], npad, kpad, packed.tobytes(), sp.tobytes(), 0))
 
     for name in sorted(tts_w):
         add_tensor("t." + name, tts_w[name])
@@ -192,10 +271,10 @@ def build_model_bin(weights_dir: Path, out_path: Path, compress_level: int = 9):
 
     toc_records = []
     data_chunks = []
-    stats = {DTYPE_F32: 0, DTYPE_Q8_PACKED: 0, DTYPE_Q8_ROW: 0, DTYPE_Q8_BLK32: 0}
+    stats = {DTYPE_F32: 0, DTYPE_Q8_PACKED: 0, DTYPE_Q8_ROW: 0, DTYPE_Q8_BLK32: 0, DTYPE_Q4_PACKED: 0}
     scale_total = 0
 
-    for name, dtype, rows, cols, rpad, cpad, dbytes, sbytes in entries:
+    for name, dtype, rows, cols, rpad, cpad, dbytes, sbytes, reserved in entries:
         cur = align16(cur)
         data_offset = cur
         data_chunks.append((data_offset, dbytes))
@@ -208,7 +287,7 @@ def build_model_bin(weights_dir: Path, out_path: Path, compress_level: int = 9):
             data_chunks.append((scale_offset, sbytes))
             cur += len(sbytes)
             scale_total += len(sbytes)
-        toc_records.append((name, dtype, rows, cols, rpad, cpad, data_offset, scale_offset))
+        toc_records.append((name, dtype, rows, cols, rpad, cpad, data_offset, scale_offset, reserved))
 
     cur = align16(cur)
     config_offset = cur
@@ -230,10 +309,10 @@ def build_model_bin(weights_dir: Path, out_path: Path, compress_level: int = 9):
         words_offset, len(words_bytes),
         total_size,
     )
-    for i, (name, dtype, rows, cols, rpad, cpad, doff, soff) in enumerate(toc_records):
+    for i, (name, dtype, rows, cols, rpad, cpad, doff, soff, resv) in enumerate(toc_records):
         name_b = name.encode("utf-8")
         name_padded = name_b + b"\0" * (64 - len(name_b))
-        struct.pack_into("<64s8I", payload, toc_offset + i * toc_entry_size, name_padded, dtype, rows, cols, rpad, cpad, doff, soff, 0)
+        struct.pack_into("<64s8I", payload, toc_offset + i * toc_entry_size, name_padded, dtype, rows, cols, rpad, cpad, doff, soff, resv)
     for off, chunk in data_chunks:
         payload[off : off + len(chunk)] = chunk
 
@@ -249,8 +328,9 @@ def build_model_bin(weights_dir: Path, out_path: Path, compress_level: int = 9):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(outer_header + compressed)
 
-    print(f"テンソル数: {len(entries)}")
+    print(f"量子化モード: {quant_mode} / テンソル数: {len(entries)}")
     print(f"  Q8_PACKED: {stats[DTYPE_Q8_PACKED] / 1e6:.2f} MB")
+    print(f"  Q4_PACKED: {stats[DTYPE_Q4_PACKED] / 1e6:.2f} MB")
     print(f"  Q8_BLK32:  {stats[DTYPE_Q8_BLK32] / 1e6:.2f} MB")
     print(f"  F32:       {stats[DTYPE_F32] / 1e6:.2f} MB")
     print(f"  scales:    {scale_total / 1e6:.2f} MB")
@@ -265,8 +345,10 @@ def main():
     p.add_argument("--weights", type=Path, default=HERE.parents[4] / "repos/chibi-weights")
     p.add_argument("--out", type=Path, default=HERE.parent / "model.bin")
     p.add_argument("--level", type=int, default=9, help="zlib 圧縮レベル (0=無圧縮, 9=最大)")
+    p.add_argument("--quant", choices=("q8", "hybrid", "q4"), default="hybrid",
+                   help="量子化モード: q8=全int8, hybrid=yomi Q4_1(G=64)+tts int8 (推奨), q4=全Q4_1")
     a = p.parse_args()
-    build_model_bin(a.weights, a.out, a.level)
+    build_model_bin(a.weights, a.out, a.level, a.quant)
 
 
 if __name__ == "__main__":

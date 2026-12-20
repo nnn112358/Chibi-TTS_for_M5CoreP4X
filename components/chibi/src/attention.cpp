@@ -209,6 +209,33 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
     const float *q_ptr = nullptr, *k_ptr = nullptr, *v_ptr = nullptr;
     int q_stride = 0, kv_stride = 0;
 
+    auto matmul_in = [&](const int8_t *xq, const float *xs, int T_rows, int row_off, int N_out, float *dst, int dst_stride) {
+        const float *bp = in_b ? (in_b + row_off) : nullptr;
+        if (in_w.dtype == DTYPE_Q4_PACKED && in_w.group_size == in_w.cols_pad) {
+            const int blk_off = row_off / 16;
+            const size_t blk_bytes = (size_t)in_w.cols_pad * 8;
+            matmul_q4_row_packed(xq, xs, nullptr, T_rows, in_w.cols_pad,
+                                 in_w.u8() + (size_t)blk_off * blk_bytes,
+                                 in_w.scale + row_off, in_w.scale + in_w.rows_pad + row_off,
+                                 nullptr, bp, N_out, align16(N_out), dst, dst_stride, staging, staging_bytes, false);
+        } else if (in_w.dtype == DTYPE_Q4_PACKED) {
+            const int G = in_w.group_size;
+            const int n_groups = in_w.cols_pad / G;
+            const int blk_off = row_off / 16;
+            const size_t blk_bytes = (size_t)n_groups * (size_t)G * 8;
+            const size_t blk_sm_u16 = (size_t)n_groups * 32;
+            matmul_q4_packed(xq, xs, nullptr, T_rows, in_w.cols_pad, G,
+                             in_w.u8() + (size_t)blk_off * blk_bytes,
+                             in_w.scale_f16() + (size_t)blk_off * blk_sm_u16,
+                             nullptr, bp, N_out, align16(N_out), dst, dst_stride, staging, staging_bytes, false);
+        } else {
+            const size_t w_off = (size_t)(row_off / 16) * (size_t)in_w.cols_pad * 16;
+            matmul_q8_packed(xq, xs, nullptr, T_rows, in_w.cols_pad,
+                             in_w.i8() + w_off, in_w.scale + row_off, nullptr, bp,
+                             N_out, align16(N_out), dst, dst_stride, staging, staging_bytes, false);
+        }
+    };
+
     if (pre_halved_qkv) {
         // FAST モード最適化: Q は偶数フレームのみ、K/V は隣接 2 フレーム平均入力に対して射影（計算量・PSRAM 半減）
         AlignedBuf<int8_t> q_even_q((size_t)Tq_eff * in_w.cols_pad);
@@ -244,13 +271,8 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
 
         q_buf.reset((size_t)Tq_eff * C);
         kv_buf.reset((size_t)Tk_eff * 2 * C);
-        matmul_q8_packed(q_even_q.data(), q_even_s.data(), nullptr, Tq_eff, K_pad,
-                         in_w.i8(), in_w.scale, nullptr, in_b,
-                         C, C, q_buf.data(), C, staging, staging_bytes, false);
-        const size_t kv_w_off = (size_t)(C / 16) * (size_t)K_pad * 16;
-        matmul_q8_packed(kv_pool_q.data(), kv_pool_s.data(), nullptr, Tk_eff, K_pad,
-                         in_w.i8() + kv_w_off, in_w.scale + C, nullptr, in_b ? (in_b + C) : nullptr,
-                         2 * C, 2 * C, kv_buf.data(), 2 * C, staging, staging_bytes, false);
+        matmul_in(q_even_q.data(), q_even_s.data(), Tq_eff, 0, C, q_buf.data(), C);
+        matmul_in(kv_pool_q.data(), kv_pool_s.data(), Tk_eff, C, 2 * C, kv_buf.data(), 2 * C);
         q_ptr = q_buf.data();
         k_ptr = kv_buf.data();
         v_ptr = kv_buf.data() + C;
@@ -258,9 +280,7 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
         kv_stride = 2 * C;
     } else if (self_attn) {
         q_buf.reset((size_t)Tq * 3 * C);
-        matmul_q8_packed(q_in_q, q_in_s, nullptr, Tq, in_w.cols_pad,
-                         in_w.i8(), in_w.scale, nullptr, in_b,
-                         3 * C, align16(3 * C), q_buf.data(), 3 * C, staging, staging_bytes, false);
+        matmul_in(q_in_q, q_in_s, Tq, 0, 3 * C, q_buf.data(), 3 * C);
         q_ptr = q_buf.data();
         k_ptr = q_buf.data() + C;
         v_ptr = q_buf.data() + 2 * C;
@@ -268,9 +288,7 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
     } else {
         q_buf.reset((size_t)Tq * C);
         kv_buf.reset((size_t)Tk * 2 * C);
-        matmul_q8_packed(q_in_q, q_in_s, nullptr, Tq, in_w.cols_pad,
-                         in_w.i8(), in_w.scale, nullptr, in_b,
-                         C, align16(C), q_buf.data(), C, staging, staging_bytes, false);
+        matmul_in(q_in_q, q_in_s, Tq, 0, C, q_buf.data(), C);
         linear_q8(kv_src, Tk, in_w, in_b, kv_buf.data(), staging, staging_bytes, C, 2 * C, false, false);
         q_ptr = q_buf.data();
         k_ptr = kv_buf.data();
