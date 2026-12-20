@@ -1,7 +1,7 @@
 # Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
 
 <img width="538" height="446" alt="image" src="https://github.com/user-attachments/assets/29b95bee-29d0-46ae-bfdf-49e03f934e48" />
-
+https://x.com/nnn112358/status/2134531322555277809?a=qNXiY3AaAZHWg9FgBUs&s=20
 
 日本語 TTS [chibi-tts](https://github.com/simulacra-inc/chibi-tts)（24 kHz、声 `yamato` / `mio`）と読み・アクセント推定 [chibi-yomi](https://github.com/simulacra-inc/chibi-yomi) を、**M5Stack CoreP4X**（ESP32-P4 rev v3.2、400 MHz × 2 コア、Flash 16 MB、HEX PSRAM 32 MB、480×480 タッチ液晶、ES8311 + 1W スピーカー）単体でリアルタイム動作させるスタンドアロン実装です。
 
