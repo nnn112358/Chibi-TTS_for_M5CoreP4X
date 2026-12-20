@@ -159,7 +159,7 @@ void layer_norm_quant_sym(const float *x, int T, int C, const float *w, const fl
 void layer_norm_dw_conv1d_quant_sym(const float *x, int T, int C,
                                     const float *ln_w, const float *ln_b,
                                     const TensorView &dw_w, const float *dw_b,
-                                    int8_t *out_q, float *out_s) {
+                                    int8_t *out_q, float *out_s, int out_step, int out_phase) {
     const int K = dw_w.cols;  // 7
     const int pad = K / 2;    // 3
     const float *wf = dw_w.f32();
@@ -169,6 +169,40 @@ void layer_norm_dw_conv1d_quant_sym(const float *x, int T, int C,
         ln_bs[c] = ln_b[c];
         dw_bs[c] = dw_b[c];
         for (int k = 0; k < K; k++) w_kc[k * C + c] = wf[c * K + k];
+    }
+
+    if (out_step == 2 && T > 4) {
+        const int ph = out_phase & 1;
+        const int T_out = (T - ph + 1) / 2;
+        parallel_for_chunks(T_out, balanced_chunk(T_out, 16), [&](int e0, int e1) {
+            const float inv_c = 1.0f / (float)C;
+            alignas(16) float ring[8][192];  // 6 KB L1 SRAM リングバッファ
+            alignas(16) float src_s[192], tmp[192];
+            alignas(16) int8_t q_s[192];
+
+            int s_prev_end = -1;
+            for (int e = e0; e < e1; e++) {
+                int t = e * 2 + ph;
+                int s_lo = std::max(0, t - pad);
+                int s_hi = std::min(T - 1, t + pad);
+                int s_start = (s_prev_end < s_lo) ? s_lo : (s_prev_end + 1);
+                for (int s = s_start; s <= s_hi; s++) {
+                    std::memcpy(src_s, x + (size_t)s * C, (size_t)C * sizeof(float));
+                    layer_norm_row(src_s, ring[s & 7], C, inv_c, ln_ws, ln_bs);
+                }
+                s_prev_end = s_hi;
+
+                std::memcpy(tmp, dw_bs, (size_t)C * sizeof(float));
+                for (int k = 0; k < K; k++) {
+                    int s = t + k - pad;
+                    if (s < 0 || s >= T) continue;
+                    dw_conv_acc_row(ring[s & 7], w_kc + k * C, C, tmp);
+                }
+                out_s[e] = quantize_row_s8(tmp, C, C, q_s);
+                std::memcpy(out_q + (size_t)e * C, q_s, (size_t)C);
+            }
+        });
+        return;
     }
 
     parallel_for_chunks(T, balanced_chunk(T, 16), [&](int t0, int t1) {

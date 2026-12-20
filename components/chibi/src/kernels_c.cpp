@@ -596,8 +596,9 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
     const bool use_pie = g_pie_enabled;
     const bool use_asym = (x_mid != nullptr && w_row_sum != nullptr);
 
+    // 小 T (yomi / enc) では 1 コア memcpy より L2+L1 ハードウェアキャッシュの並列読込が高速
     int max_tile_blocks = std::min(n_blocks, 64);
-    bool use_staging = (staging_buf != nullptr && staging_bytes >= block_bytes);
+    bool use_staging = (staging_buf != nullptr && staging_bytes >= block_bytes && T > 48);
     if (use_staging) {
         int fit = (int)(staging_bytes / block_bytes);
         max_tile_blocks = std::min(max_tile_blocks, std::max(1, fit));
@@ -610,7 +611,7 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
 
     // L1 D-Cache (64KB/core) に重みサブタイル (<= 32KB) を常駐させ、複数フレームで再利用する！
     const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));
-    const int max_fchunk = (K_pad <= 256) ? 16 : ((K_pad <= 640) ? 8 : 4);
+    const int max_fchunk = (K_pad <= 256) ? 16 : ((K_pad <= 640) ? 12 : 8);
     const int frame_chunk = balanced_chunk(T, max_fchunk);
 
     for (int nb0 = 0; nb0 < n_blocks; nb0 += max_tile_blocks) {
@@ -629,7 +630,7 @@ void matmul_q8_packed(const int8_t *x_q, const float *x_scale, const float *x_mi
 
         parallel_for_chunks(T, frame_chunk, [&](int t0, int t1) {
             const int cnt = t1 - t0;
-            alignas(16) int8_t xq_batch[16 * 320];  // 5120 B (>= 16*256, 8*640, 4*1024)
+            alignas(16) int8_t xq_batch[8192];      // 8 KB (>= 16*256, 12*640, 8*1024)
             alignas(16) int32_t acc_sub[16 * 16];   // 1024 B (最大 16 ブロック)
             const bool batch_fits = ((size_t)cnt * K_pad <= sizeof(xq_batch));
             if (batch_fits) {
@@ -690,7 +691,7 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
         constexpr int HALF_N = 512;
         constexpr int HALF_BLK = HALF_N / 16;  // 32 blocks = 128 KB
         const size_t half_w_bytes = (size_t)HALF_BLK * block_bytes;
-        const bool use_stg = (staging_buf != nullptr && staging_bytes >= half_w_bytes);
+        const bool use_stg = (staging_buf != nullptr && staging_bytes >= half_w_bytes && T > 48);
         auto &ks = kernel_scratch();
         float *ws_t = ks.ws;
         float *bp_t = ks.bp;
@@ -698,21 +699,23 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
         float *mn_arr_all = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
         float *mx_arr_all = static_cast<float *>(alloc_aligned((size_t)T * sizeof(float), false));
         const int b_l1_tile = std::max(1, std::min(16, (int)(32768 / block_bytes)));  // 8 blocks = 32 KB
+        constexpr int T0_CHUNK = 8;
         constexpr int FUSED_CHUNK = 4;
+        const int eff_t0_chunk = balanced_chunk(T, T0_CHUNK);
         const int eff_fchunk = balanced_chunk(T, FUSED_CHUNK);
 
-        // Tile 0: columns 0..511
+        // Tile 0: columns 0..511 (スタックに work_hi 不要のため 8 フレーム単位で L1 重み再利用 2×!)
         const int8_t *w0 = w_pack;
         if (use_stg) { std::memcpy(staging_buf, w0, half_w_bytes); w0 = staging_buf; }
         std::memcpy(ws_t, w_scale, HALF_N * sizeof(float));
         if (bias) std::memcpy(bp_t, bias, HALF_N * sizeof(float));
         else std::memset(bp_t, 0, HALF_N * sizeof(float));
 
-        parallel_for_chunks(T, eff_fchunk, [&](int t0, int t1) {
+        parallel_for_chunks(T, eff_t0_chunk, [&](int t0, int t1) {
             const int cnt = t1 - t0;
-            alignas(16) int8_t xq_batch[FUSED_CHUNK * 256];
+            alignas(16) int8_t xq_batch[T0_CHUNK * 256];
             alignas(16) int32_t acc_sub[8 * 16];
-            float mn_loc[FUSED_CHUNK], mx_loc[FUSED_CHUNK];
+            float mn_loc[T0_CHUNK], mx_loc[T0_CHUNK];
             for (int ti = 0; ti < cnt; ti++) { mn_loc[ti] = 1e30f; mx_loc[ti] = -1e30f; }
             std::memcpy(xq_batch, x_q + (size_t)t0 * K_pad, (size_t)cnt * K_pad);
 
@@ -828,7 +831,7 @@ void matmul_q8_fused_act_quant(const int8_t *x_q, const float *x_scale, const fl
     float *rs_sram = ks.rs;
     float *bp_sram = ks.bp;
 
-    const bool use_stg = (staging_buf != nullptr && total_w_bytes <= staging_bytes);
+    const bool use_stg = (staging_buf != nullptr && total_w_bytes <= staging_bytes && T > 48);
     const int8_t *w_base = w_pack;
     if (use_stg) {
         std::memcpy(staging_buf, w_pack, total_w_bytes);

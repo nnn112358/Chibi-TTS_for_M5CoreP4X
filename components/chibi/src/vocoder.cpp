@@ -51,6 +51,10 @@ struct BoxMullerRLut {
         int idx = (int)p;
         return tab[idx] + (p - (float)idx) * (tab[idx + 1] - tab[idx]);
     }
+    inline float fast(float u) const {
+        if (u >= UMAX) return std::sqrt(-2.0f * fast_logf(1.0f - u));
+        return tab[(int)(u * INV_STEP + 0.5f)];
+    }
 };
 BoxMullerRLut *g_bm_r_lut = nullptr;
 inline const BoxMullerRLut &bm_r_lut() {
@@ -61,24 +65,34 @@ inline const BoxMullerRLut &bm_r_lut() {
     return *g_bm_r_lut;
 }
 
-IRAM_ATTR void box_muller(const float * __restrict u, float * __restrict out) {
+IRAM_ATTR void box_muller(const float * __restrict u, float * __restrict out, bool fast_mode = false) {
     const auto &sc = sincos_lut();
     const auto &rl = bm_r_lut();
-    for (int i = 0; i < 8; i++) {
-        float r = rl(u[i]);
-        float s, c;
-        sc.sincos(TAU * u[i + 8], &s, &c);
-        out[i] = r * c;
-        out[i + 8] = r * s;
+    if (fast_mode) {
+        for (int i = 0; i < 8; i++) {
+            float r = rl.fast(u[i]);
+            float s, c;
+            sc.sincos_fast(TAU * u[i + 8], &s, &c);
+            out[i] = r * c;
+            out[i + 8] = r * s;
+        }
+    } else {
+        for (int i = 0; i < 8; i++) {
+            float r = rl(u[i]);
+            float s, c;
+            sc.sincos(TAU * u[i + 8], &s, &c);
+            out[i] = r * c;
+            out[i + 8] = r * s;
+        }
     }
 }
 
 class Randn {
 public:
     Randn(uint32_t seed, int64_t size) : state_(seed), body_(size / 16), tail_(size % 16) {}
-    IRAM_ATTR void read(float *out, int n) {
+    IRAM_ATTR void read(float *out, int n, bool fast_mode = false) {
         while (n) {
-            if (at_ == count_) refill();
+            if (at_ == count_) refill(fast_mode);
             int m = std::min(n, count_ - at_);
             std::memcpy(out, ready_ + at_, m * sizeof(float));
             at_ += m, out += m, n -= m;
@@ -86,17 +100,17 @@ public:
     }
 
 private:
-    IRAM_ATTR void draw(float *out) {
+    IRAM_ATTR void draw(float *out, bool fast_mode) {
         float u[16];
         for (int i = 0; i < 16; i++) u[i] = (state_() & 0xFFFFFF) * (1.f / (1 << 24));
-        box_muller(u, out);
+        box_muller(u, out, fast_mode);
     }
-    IRAM_ATTR void refill() {
-        draw(ready_);
+    IRAM_ATTR void refill(bool fast_mode) {
+        draw(ready_, fast_mode);
         at_ = 0, count_ = 16;
         if (--body_ == 0 && tail_) {
             for (int i = 0; i < tail_; i++) state_();
-            draw(ready_ + tail_);
+            draw(ready_ + tail_, fast_mode);
             count_ += tail_;
         }
     }
@@ -396,14 +410,89 @@ IRAM_ATTR void filter_batch_one_fast(const Fft<N> &fft,
     fft_butterflies(fft, x_re, x_im);
 
     if constexpr (N == 256) {
-        // noise ケプストラムは p ∈ [0, 31] (NOISE_CEP=32) のみ非ゼロ → 16 点ブロック先頭 2 段を厳密スキップ！
+        // noise ケプストラム: cep0 と cep1 は同一フレームで c[0] のみ異なる（厳密同形）場合、
+        // h_im=0 の実入力 FFT 1 回から exp/sincos を半減して厳密に両サブフレームを計算可能！
+        bool same_shape = (cep0[1] == cep1[1] && cep0[2] == cep1[2] && cep0[3] == cep1[3]);
+        if (same_shape) {
+            for (int m = 0; m < 16; m++) {
+                int low4 = ((m & 3) << 2) | (m >> 2);
+                float ar = cep0[low4], br = cep0[16 + low4];
+                float *hr = h_re + m * 16;
+                float *hi = h_im + m * 16;
+                hr[0]  = ar + br; hi[0]  = 0.f;
+                hr[4]  = ar;      hi[4]  = -br;
+                hr[8]  = ar - br; hi[8]  = 0.f;
+                hr[12] = ar;      hi[12] = br;
+                for (int k = 1; k < 4; k++) {
+                    float c1 = fft.c[k * 16], s1 = fft.s[k * 16];
+                    float r1r = br * c1, r1i = br * s1;
+                    hr[k]      = ar + r1r; hi[k]      = r1i;
+                    hr[k + 4]  = ar + r1i; hi[k + 4]  = -r1r;
+                    hr[k + 8]  = ar - r1r; hi[k + 8]  = -r1i;
+                    hr[k + 12] = ar - r1i; hi[k + 12] = r1r;
+                }
+            }
+            fft_butterflies_from(fft, h_re, h_im, 16);
+
+            float exp_dg = fast_expf(cep1[0] - cep0[0]);
+            float y_re[N], y_im[N];
+            {
+                float g0 = ex.fast(h_re[0]), g1 = g0 * exp_dg;
+                int p0 = inv_perm[0];
+                y_re[p0] = x_re[0] * g0;
+                y_im[p0] = -(x_im[0] * g1);
+            }
+            {
+                constexpr int H = N / 2;
+                float g0 = ex.fast(h_re[H]), g1 = g0 * exp_dg;
+                int pH = inv_perm[H];
+                y_re[pH] = x_re[H] * g0;
+                y_im[pH] = -(x_im[H] * g1);
+            }
+            for (int k = 1; k < N / 2; k++) {
+                int m = N - k;
+                float ar = x_re[k], ai = x_im[k], br = x_re[m], bi = x_im[m];
+                float g0 = ex.fast(h_re[k]);
+                float s0, c0;
+                sc.sincos_fast(h_im[k], &s0, &c0);
+                c0 *= g0; s0 *= g0;
+                float c1 = c0 * exp_dg, s1 = s0 * exp_dg;
+
+                float r0 = 0.5f * (ar + br), i0 = 0.5f * (ai - bi);
+                float r1 = 0.5f * (ai + bi), i1 = 0.5f * (br - ar);
+
+                float yr0 = r0 * c0 - i0 * s0, yi0 = r0 * s0 + i0 * c0;
+                float yr1 = r1 * c1 - i1 * s1, yi1 = r1 * s1 + i1 * c1;
+                int pk = inv_perm[k], pm = inv_perm[m];
+                y_re[pk] = yr0 - yi1;
+                y_im[pk] = -(yi0 + yr1);
+                y_re[pm] = yr0 + yi1;
+                y_im[pm] = -(yr1 - yi0);
+            }
+            fft_butterflies(fft, y_re, y_im);
+            const float pos_scale = 1.0f / (float)N;
+            const float neg_scale = -1.0f / (float)N;
+            for (int i = 0; i < N; i += 4) {
+                float w0 = win[i + 0], w1 = win[i + 1], w2 = win[i + 2], w3 = win[i + 3];
+                out0[i + 0] = y_re[i + 0] * pos_scale * w0;
+                out0[i + 1] = y_re[i + 1] * pos_scale * w1;
+                out0[i + 2] = y_re[i + 2] * pos_scale * w2;
+                out0[i + 3] = y_re[i + 3] * pos_scale * w3;
+                out1[i + 0] = y_im[i + 0] * neg_scale * w0;
+                out1[i + 1] = y_im[i + 1] * neg_scale * w1;
+                out1[i + 2] = y_im[i + 2] * neg_scale * w2;
+                out1[i + 3] = y_im[i + 3] * neg_scale * w3;
+            }
+            return;
+        }
+
+        // 末尾奇数フレーム用フォールバック
         for (int m = 0; m < 16; m++) {
             int low4 = ((m & 3) << 2) | (m >> 2);
             float ar = cep0[low4], ai = cep1[low4];
             float br = cep0[16 + low4], bi = cep1[16 + low4];
             float *hr = h_re + m * 16;
             float *hi = h_im + m * 16;
-            // k = 0 (W_16^0 = 1)
             hr[0]  = ar + br; hi[0]  = ai + bi;
             hr[4]  = ar + bi; hi[4]  = ai - br;
             hr[8]  = ar - br; hi[8]  = ai - bi;
@@ -929,7 +1018,7 @@ struct Vocoder {
                         pulses(f0 + a, f0[std::min(b, frames - 1)], b - a, cycle, source_v, fast_mode);
                     },
                     [&]() {
-                        random.read(source_n, n);
+                        random.read(source_n, n, fast_mode);
                     });
             }
 
