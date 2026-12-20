@@ -19,6 +19,7 @@ constexpr uint32_t DTYPE_Q8_PACKED = 1u;
 constexpr uint32_t DTYPE_Q8_ROW = 2u;
 constexpr uint32_t DTYPE_Q8_BLK32 = 3u;  // 埋め込み用: int8[rows, cols] + float32 scale[rows, cols/32]
 constexpr uint32_t DTYPE_Q4_PACKED = 4u; // Q4_1 パック（per-row: fp32 scale+min / group G=32,64: fp16 scale+min）
+constexpr uint32_t DTYPE_Q8_PACKED_DELTA = 5u; // 追加モデル用: ベース t.* の Q8_PACKED からの int8 差分（起動時インプレース復元）
 
 inline float fp16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;

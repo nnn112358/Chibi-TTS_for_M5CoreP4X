@@ -116,6 +116,8 @@ public:
     std::vector<float> speak(const std::string &text, const Options &o, Timings *timings = nullptr) const;
 
     const std::vector<std::string> &voices() const { return voices_; }
+    bool has_voice(const std::string &name) const;
+    std::string next_voice(const std::string &cur) const;
     void set_low_memory(bool en);
     bool is_low_memory() const { return low_memory_; }
     size_t staging_bytes() const { return staging_bytes_; }
@@ -134,9 +136,14 @@ private:
     std::unordered_map<std::string, TensorView> tensors_;
     std::vector<std::u32string> tokens_, boundaries_;
     std::vector<std::string> voices_;
-    std::vector<float> phase_noise_;
+    struct VoiceSpec {
+        std::string name;
+        std::string prefix;  // "t.", "t1.", ...
+        int local_id = 0;
+        float phase_noise = 0.0f;
+    };
+    std::vector<VoiceSpec> voice_specs_;
     Codes chars_, moras_;
-    int tts_enc_layers_ = 0, tts_pros_layers_ = 0, tts_acou_layers_ = 0;
     int yomi_enc_layers_ = 0, yomi_slot_layers_ = 0, yomi_acc_layers_ = 0;
 
     mutable int8_t *staging_ = nullptr;
@@ -145,14 +152,32 @@ private:
     bool low_memory_ = false;
     float *row_sums_buf_ = nullptr;
 
-    // 高速モード用の起動時 int8 パック済みヘッド重み（y.out / vocoder.harmonic / vocoder.noise, 計 ~55 KB PSRAM）
+    // 高速モード用の起動時 int8 パック済みヘッド重み（y.out / 各モデルの vocoder.harmonic & noise）
     struct FastHead {
         TensorView tv;
         int8_t *w = nullptr;
         float *s = nullptr;
+        FastHead() = default;
+        FastHead(const FastHead &) = delete;
+        FastHead &operator=(const FastHead &) = delete;
+        FastHead(FastHead &&o) noexcept : tv(o.tv), w(o.w), s(o.s) { o.w = nullptr; o.s = nullptr; }
+        FastHead &operator=(FastHead &&o) noexcept {
+            if (this != &o) {
+                reset();
+                tv = o.tv; w = o.w; s = o.s;
+                o.w = nullptr; o.s = nullptr;
+            }
+            return *this;
+        }
+        void reset() noexcept;
         ~FastHead();
     };
-    FastHead fast_y_out_, fast_voc_harm_, fast_voc_noise_;
+    struct TtsModelMeta {
+        int enc_layers = 0, pros_layers = 0, acou_layers = 0;
+        FastHead fast_voc_harm, fast_voc_noise;
+    };
+    FastHead fast_y_out_;
+    std::unordered_map<std::string, TtsModelMeta> tts_models_;
 };
 
 }  // namespace chibi

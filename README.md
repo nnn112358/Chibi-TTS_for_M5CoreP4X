@@ -10,11 +10,11 @@
 
 ---
 
-日本語 TTS [**chibi-tts**](https://github.com/simulacra-inc/chibi-tts)（24 kHz・話者 `yamato` / `mio`）と読み・アクセント推定 [**chibi-yomi**](https://github.com/simulacra-inc/chibi-yomi) を、**M5Stack CoreP4X**（ESP32-P4 rev v3.2 / 400 MHz × 2 コア / Flash 16 MB / HEX PSRAM 32 MB）単体でリアルタイム動作させるスタンドアロン実装です。
+日本語 TTS [**chibi-tts**](https://github.com/simulacra-inc/chibi-tts)（24 kHz・話者 `yamato` / `mio` および `sasayaki` / `oneesan` 等の追加ファインチューンモデル）と読み・アクセント推定 [**chibi-yomi**](https://github.com/simulacra-inc/chibi-yomi) を、**M5Stack CoreP4X**（ESP32-P4 rev v3.2 / 400 MHz × 2 コア / Flash 16 MB / HEX PSRAM 32 MB）単体でリアルタイム動作させるスタンドアロン実装です。
 
 ## 主な特長
 
-- **完全スタンドアロン & モデル無改変（Q4_1 Hybrid 量子化）**: 公式 `chibi-tts` (4.5M) + `chibi-yomi` (10.3M) を再学習・縮小なしで **Q4_1 Hybrid 量子化**（`yomi` を 4-bit Q4_1、`tts` を 8-bit int8）・16 列パック・zlib 圧縮した単一 `model.bin`（**10.49 MB**、従来の int8 比 **-4.20 MB / -29%**）として内蔵 Flash に格納し、起動時に PSRAM へ高速展開（**3.14 秒**、待機時 PSRAM 空き **18.0 MiB**）。用途に応じて `--quant hybrid`（推奨）/ `q4`（最小 **8.95 MB**）/ `q8`（全 int8）を同一ファームウェアで透過サポート。
+- **完全スタンドアロン & モデル無改変（Q4_1 Hybrid + 無劣化差分 Q8 マルチ話者パック）**: 公式 `chibi-tts` (4.5M) + `chibi-yomi` (10.3M) を再学習・縮小なしで **Q4_1 Hybrid 量子化**（`yomi` を 4-bit Q4_1、`tts` を 8-bit int8）・16 列パック・zlib 圧縮した単一 `model.bin`（標準 2 話者 **10.49 MB** / 起動 **3.14 秒** / PSRAM 空き **18.0 MiB**）として内蔵 Flash に格納。さらに追加ファインチューン TTS モデルを無劣化差分 int8（`DTYPE_Q8_PACKED_DELTA`）で統合でき、**4 話者（`yamato` / `mio` / `sasayaki` / `oneesan`）全収録でも 13.82 MB（起動 4.41 秒・PSRAM 空き 13.3 MiB）** で既存の 14.74 MB Flash パーティションにそのまま収容可能。用途に応じて `--quant hybrid`（推奨）/ `q4`（最小 **8.95 MB**）/ `q8`（全 int8）を同一ファームウェアで透過サポート。
 - **実時間の 6.00 倍で音声合成（Q4_1 融合 PIE + マルチクエリ Attention PIE + PIE FFT + U-Net T/2）**: ESP32-P4 PIE (`xespv`) 融合 Q4_1 展開＋QACC 累算 GEMM（`pie_gemm_q4_row_mf`）、4 クエリ一括 Attention PIE GEMM（`pie_gemm_s8_16_blk_mf`）、全ステージ融合 16-bit BFP FFT、FlashAttention-2 SRAM タイル化、U-Net 型 `T/2` 声スタック（5-tap 畳み込み DW + 最終層フル復元）、高速ボコーダにより、合成のみ **RTF 0.167（6.00×）**、読み＋合成全体でも **RTF 0.227〜0.238（4.21〜4.41×）** を達成。
 - **30 秒級の単文も全モードでリアルタイム**: Q4_1 導入による PSRAM +4 MiB 確保＋マルチクエリ FlashAttention-2 PIE により、モデル上限手前の **29.9 秒単文（158 文字）** を高音質 `NORMAL` でも **28.1 秒（RTF 0.940）**、`FAST+ECO` では **10.7 秒（RTF 0.356・2.81×）** で合成可能。
 - **4 動作モード即時切替 & 省 SRAM 設計**: `NORMAL` / `FAST` / `ECO` / `FAST+ECO` を画面ボタン 1 つ（またはシリアル `MODE 0..3`）で切替可能。`ECO` 系は内部 SRAM 空き **255 KiB**（1 コア併用時 **275 KiB**）を確保しながら速度低下ほぼゼロ。
@@ -55,11 +55,19 @@ M5Stack CoreP4X 実測値（Q4_1 Hybrid `model.bin` 10.49 MB / PIE 2 コア / `y
 ### 1. `model.bin` の生成
 
 ```sh
-# 推奨: Q4_1 Hybrid (yomi 4-bit Q4_1 + tts 8-bit int8, 10.49 MB, 起動 3.1s, 声は無劣化)
-uv run --no-project --with numpy --with safetensors \
+# 推奨 (標準 2 話者: yamato / mio): Q4_1 Hybrid (10.49 MB, 起動 3.14s, 声は無劣化)
+uv run --no-project --with numpy \
   python3 tools/convert.py --weights /path/to/chibi-weights --quant hybrid --out model.bin
 
-# 最小サイズ: 全 Q4_1 (8.95 MB) / 従来全 int8: --quant q8 (14.69 MB) も同一ファームウェアで動作
+# 拡張 4 話者 (yamato / mio / sasayaki / oneesan): zip から一括統合 (13.82 MB, 起動 4.41s, 全話者 Q8 無劣化)
+uv run --no-project --with numpy \
+  python3 tools/convert.py --weights /path/to/chibi-weights \
+    --pack-zip /path/to/chibi-tts-sasayaki-oneesan.zip --quant hybrid --out model.bin
+
+# 任意の追加ファインチューン TTS モデルを個別に同梱する場合:
+#   python3 tools/convert.py --weights /path/to/chibi-weights \
+#     --tts /path/to/primary_tts --extra-tts /path/to/extra_tts:voice_name --quant hybrid --out model.bin
+# 最小サイズ: --quant q4 (2 話者 8.95 MB) / 従来全 int8: --quant q8 (2 話者 14.69 MB) も同一ファームウェアで動作
 ```
 
 ### 2. CoreP4X ファームウェアのビルドと書き込み
@@ -103,17 +111,18 @@ cmake --build host/build -j
 ### タッチ UI（480×480）
 - **ヘッダー左**: モード切替（`NORMAL` 灰 → `FAST` 琥珀 → `ECO` ティール → `FAST+ECO` 青）
 - **ヘッダー中央**: スピーカー切替（`SPK OFF` / `SPK ON`、起動時デフォルト OFF）
-- **ヘッダー右**: 話者切替（`yamato` / `mio`）
+- **ヘッダー右**: 話者切替（`model.bin` 収録の全話者を動的循環: 例 `yamato` → `mio` → `sasayaki` → `oneesan`）
 - **中央カード**: ステータス、テキスト、合計時間・音声長・RTF、内訳（読み＋声＋波形）を表示
 - **下部リスト**: プリセット例文 6 件をタップして即時合成
 
 ### USB シリアル制御（`tools/serial_cmd.py`）
 
 ```sh
-# ボード情報確認・モード切替・発話
+# ボード情報確認・モード切替・話者切替・発話
 uv run --no-project --with pyserial python3 tools/serial_cmd.py info
 uv run --no-project --with pyserial python3 tools/serial_cmd.py mode fast_eco
-uv run --no-project --with pyserial python3 tools/serial_cmd.py speak "こんにちは、CoreP4X です。" --mode fast_eco --play
+uv run --no-project --with pyserial python3 tools/serial_cmd.py voice sasayaki
+uv run --no-project --with pyserial python3 tools/serial_cmd.py speak "こんにちは、CoreP4X です。" --voice oneesan --mode fast_eco --play
 
 # PC 版との波形一致検証（Stage 3）
 uv run --no-project --with pyserial --with numpy python3 tools/serial_cmd.py verify --mode normal
@@ -129,7 +138,7 @@ uv run --no-project --with pyserial --with numpy python3 tools/serial_cmd.py ver
 | `MODE <0..3\|normal\|fast\|eco\|fast_eco>` | 4 動作モードの切替 |
 | `FAST <0\|1>` / `LOWMEM <0\|1>` | 高速化 / 省メモリフラグの個別切替 |
 | `PIE <0\|1>` / `THREADS <1\|2>` | PIE SIMD 有効・無効 / スレッド数（1〜2）の切替 |
-| `SPK <0\|1>` / `VOICE <yamato\|mio>` | スピーカー出力 / 話者の切替 |
+| `SPK <0\|1>` / `VOICE <name>` | スピーカー出力 / 収録話者（`INFO` の `voices=` 一覧）の切替 |
 | `READ <text>` / `SAY <text>` | 読み・アクセント推定のみ / 現在の設定で合成 |
 | `SPEAK <voice> <play> <dump_wav> <seed> <text>` | 詳細指定での合成（`dump_wav=1` で Base64 WAV を返送） |
 

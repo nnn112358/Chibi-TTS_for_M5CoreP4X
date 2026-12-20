@@ -127,9 +127,12 @@ def main():
     mp = sub.add_parser("mode")
     mp.add_argument("target", choices=("normal", "fast", "eco", "fast_eco", "0", "1", "2", "3"))
 
+    vcp = sub.add_parser("voice")
+    vcp.add_argument("name", help="切替先の話者名 (例: yamato, mio, sasayaki, oneesan)")
+
     sp = sub.add_parser("speak")
     sp.add_argument("text")
-    sp.add_argument("--voice", default="yamato", choices=("yamato", "mio"))
+    sp.add_argument("--voice", default="yamato")
     sp.add_argument("--play", action="store_true")
     sp.add_argument("--mode", choices=("normal", "fast", "eco", "fast_eco"), help="4 動作モード指定")
     sp.add_argument("--fast", action="store_true", help="--mode fast のショートカット")
@@ -153,6 +156,9 @@ def main():
         elif a.cmd == "mode":
             dev.send(f"MODE {a.target}")
             print(dev.read_until_prefix(["@OK", "@ERR"]))
+        elif a.cmd == "voice":
+            dev.send(f"VOICE {a.name}")
+            print(dev.read_until_prefix(["@OK", "@ERR"]))
         elif a.cmd == "speak":
             mode = a.mode or ("fast" if a.fast else "normal")
             dev.send(f"MODE {mode}")
@@ -172,12 +178,21 @@ def main():
             dev.read_until_prefix(["@OK", "@ERR"])
             eng = HostEngine(a.library, a.model, threads=4)
             eng.set_fast_mode(use_fast)
+            info_line = dev.info()
+            dev_voices = []
+            for tok in info_line.split():
+                if tok.startswith("voices="):
+                    dev_voices = [v for v in tok[len("voices="):].split(",") if v]
             cases = [
                 ("今日はとてもいい天気ですね。", "yamato", 0),
                 ("駅の近くに新しいパン屋ができました。", "mio", 0),
                 ("明日の会議は午後三時から始まります。", "yamato", 7),
                 ("冷たい水を一杯いただけますか？", "mio", 3),
             ]
+            if "sasayaki" in dev_voices:
+                cases.append(("そっと耳元でお話ししますね。", "sasayaki", 0))
+            if "oneesan" in dev_voices:
+                cases.append(("ゆっくり休んでいってくださいね。", "oneesan", 0))
             worst_snr = float("inf")
             failed = 0
             for text, voice, seed in cases:

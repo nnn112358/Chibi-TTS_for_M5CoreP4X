@@ -274,6 +274,9 @@ extern "C" void app_main() {
         size_t staging = (largest_int >= 180 * 1024) ? (128 * 1024) : (64 * 1024);
         ESP_LOGI(TAG, "Internal SRAM largest=%u, staging=%u", (unsigned)largest_int, (unsigned)staging);
         st.tts = std::make_unique<chibi::ChibiTTS>(std::move(model_buf), staging);
+        if (!st.tts->voices().empty() && !st.tts->has_voice(st.voice)) {
+            st.voice = st.tts->voices()[0];
+        }
         st.model_ok = true;
         char head[128], det[128];
         std::snprintf(head, sizeof(head), "PIE %.2f GMAC/s (2コア)", bench.pie_2core_gmacs);

@@ -130,7 +130,11 @@ void handle_touch(int tx, int ty) {
             if (!st.spk_enabled) M5.Speaker.stop();
             draw_ui();
         } else if (tx >= 348) {
-            st.voice = (st.voice == "yamato") ? "mio" : "yamato";
+            if (st.tts && !st.tts->voices().empty()) {
+                st.voice = st.tts->next_voice(st.voice);
+            } else {
+                st.voice = (st.voice == "yamato") ? "mio" : "yamato";
+            }
             draw_ui();
         }
     } else if (ty >= 210) {

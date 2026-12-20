@@ -57,14 +57,23 @@ void handle_serial_line(const std::string &line) {
     } else if (cmd == "INFO") {
         esp_chip_info_t ci;
         esp_chip_info(&ci);
-        std::printf("@INFO cores=%d rev=%d psram=%u pie=%d model=%d spk=%d mode=%s fast=%d lowmem=%d staging=%u free_int=%u largest_int=%u free_psram=%u\n",
+        std::string vlist;
+        if (st.tts) {
+            const auto &vs = st.tts->voices();
+            for (size_t i = 0; i < vs.size(); i++) {
+                if (i) vlist += ',';
+                vlist += vs[i];
+            }
+        }
+        std::printf("@INFO cores=%d rev=%d psram=%u pie=%d model=%d spk=%d mode=%s fast=%d lowmem=%d staging=%u free_int=%u largest_int=%u free_psram=%u voice=%s voices=%s\n",
                     ci.cores, ci.revision, (unsigned)esp_psram_get_size(),
                     chibi::pie_is_enabled() ? 1 : 0, st.model_ok ? 1 : 0, st.spk_enabled ? 1 : 0,
                     mode_slug(st.mode), st.fast_mode ? 1 : 0, st.low_mem ? 1 : 0,
                     (unsigned)(st.tts ? st.tts->staging_bytes() : 0),
                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                    st.voice.c_str(), vlist.c_str());
     } else if (cmd == "BENCH") {
         auto b = run_matmul_bench();
         std::printf("@BENCH raw_1c=%.3f raw_2c=%.3f c_1core=%.3f pie_1core=%.3f pie_2core=%.3f psram_mbs=%.1f\n",
@@ -149,12 +158,13 @@ void handle_serial_line(const std::string &line) {
     } else if (cmd == "VOICE") {
         std::string v;
         iss >> v;
-        if (v == "yamato" || v == "mio") {
+        bool ok = st.tts ? st.tts->has_voice(v) : (v == "yamato" || v == "mio");
+        if (ok) {
             st.voice = v;
             draw_ui();
             std::printf("@OK voice=%s\n", st.voice.c_str());
         } else {
-            std::printf("@ERR unknown voice\n");
+            std::printf("@ERR unknown voice: %s\n", v.c_str());
         }
     } else {
         std::printf("@ERR unknown cmd: %s\n", cmd.c_str());

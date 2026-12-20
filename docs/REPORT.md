@@ -107,7 +107,7 @@ flowchart LR
 
 | パス | 役割 |
 |---|---|
-| `tools/convert.py` | 公式 safetensors + `words.tsv` → Q4_1 / int8 量子化・16 列パック・zlib 圧縮 `model.bin` 生成 |
+| `tools/convert.py` | 公式 safetensors + `words.tsv`（および追加モデル zip/ディレクトリ）→ Q4_1 / int8 / 無劣化差分 Q8・16 列パック・zlib 圧縮 `model.bin` 生成 |
 | `tools/gen_charts.py` | `docs/bench_chibi_corep4x.json` からドキュメント用 SVG グラフ 2 種を自動生成 |
 | `components/chibi/src/model_loader.cpp` | Flash パーティション `model` から ROM `tinfl` によるストリーミング展開＋IEEE CRC32 検証 |
 | `components/chibi/src/kernels_pie.S` | ESP32-P4 PIE (`xespv`) IRAM 常駐カーネル（`pie_gemv_s8_16*`, `pie_gemm_s8_16_mf`, `pie_unpack_q4_to_s8`, `pie_gemm_q4_grp_mf`, `pie_fft_s16_all`） |
@@ -132,9 +132,10 @@ flowchart LR
 - **量子化・パッキング形式**:
   - `DTYPE_Q4_PACKED`: 非対称 4-bit unsigned (`q ∈ [0, 15]`) パック（`lo = k=2j`, `hi = k=2j+1`、16 出力列連続）。per-row (`group_size == K_pad`, 4.0 bit/param, fp32 `scale+min`) とグループ版 (`G=32/64`, 4.5〜5.0 bit/param, fp16 `scale+min`) の両方をサポートし、`tools/convert.py --quant {hybrid,q4,q8}` で選択可能。推奨 **`hybrid`**（`yomi` Q4_1 + `tts` Q8）は **10.49 MB（起動 3.14 秒・PSRAM 空き 18.0 MiB）**、最小 **`q4`** は **8.95 MB**。
   - `DTYPE_Q8_PACKED`: 重みを `[N_pad/16][K_pad][16]`（出力 16 列連続）へ事前転置し、行ごとスケール `scale[N]` と非対称入力補正用 `row_sum[N] = scale[n] * sum_k w_q[n,k]` を保持。
+  - `DTYPE_Q8_PACKED_DELTA`: 複数ファインチューン TTS モデル統合用の無劣化差分 int8。追加モデル（`t1.*`, `t2.*`, ...）の各 Q8 重みをベースモデル `t.*` との mod-256 差分 `(q - q_base) & 0xFF` として保存し、zlib 圧縮効率を大幅に向上（例: `oneesan` 単独圧縮 4.01 MB → 差分圧縮 **2.82 MB**）。起動時に `ChibiTTS` コンストラクタの Pass 2 でベース `t.*` からインプレース復元（bit-exact・`max_sample_diff = 0`）して `DTYPE_Q8_PACKED` へ昇格するため、推論時オーバーヘッドおよび話者切替遅延は **0 ms**。`config.tsv` のオプション `voice_models` 行（例: `t:0`, `t:1`, `t:2`, `t1:2`）で話者ごとのモデルプレフィックスとローカル話者 ID をルーティングし、**4 話者（`yamato` / `mio` / `sasayaki` / `oneesan`）全収録 `model.bin` を 13.82 MB（展開 16.49 MB、起動 4.41 秒、待機時空き PSRAM 13.30 MiB）** で既存の 14.74 MB Flash `model` パーティションへ収容可能。
   - `DTYPE_Q8_BLK32`: 埋め込みテーブル（`y.embed` 等）を 32 要素ブロック単位の int8 + fp32 スケールで量子化し、読み精度劣化を抑制しつつ大幅圧縮。
   - `DTYPE_F32`: LayerNorm・バイアス・Depthwise Conv 等の微小テンソルのみ fp32 保持。
-- **起動ロード**: ESP32-P4 ROM 内蔵 `tinfl` により Flash から 32 KB チャンクで PSRAM へ直接ストリーミング展開（`hybrid`: **3.14 秒** / `q8`: **4.32 秒**）。
+- **起動ロード**: ESP32-P4 ROM 内蔵 `tinfl` により Flash から 32 KB チャンクで PSRAM へ直接ストリーミング展開（2 話者 `hybrid`: **3.14 秒** / 4 話者 `hybrid+delta`: **4.41 秒** / 2 話者 `q8`: **4.32 秒**）。
 
 ---
 
@@ -199,9 +200,9 @@ Wi-Fi / BLE やユーザーアプリとの共存を見据え、内部 SRAM 消�
 
 ### 2.6 M5Unified UI・4 モード操作・シリアル制御
 
-- **4 動作モード統合**: ヘッダーの 1 ボタン（またはシリアル `MODE 0..3`）で `NORMAL`（灰）→ `FAST`（琥珀）→ `ECO`（ティール）→ `FAST+ECO`（青）を即時循環切替。
+- **4 動作モード統合 & 動的マルチ話者切替**: ヘッダー左の 1 ボタン（またはシリアル `MODE 0..3`）で `NORMAL`（灰）→ `FAST`（琥珀）→ `ECO`（ティール）→ `FAST+ECO`（青）を即時循環切替。ヘッダー右の話者ボタンは `ChibiTTS::voices()` / `next_voice()` を参照し、2 話者モデル・4 話者モデル（`yamato` / `mio` / `sasayaki` / `oneesan`）のいずれでも収録全話者を動的に循環切替できる。
 - **スピーカーデフォルト OFF**: 起動時は `SPK OFF`（サイレント計測モード）とし、ボタンまたは `SPK 1` で切替。画面には読み時間・合成時間・合計時間・RTF（実時間比）・空き内部 SRAM をリアルタイム表示。
-- **USB シリアルプロトコル**（`serial_proto.cpp`, `tools/serial_cmd.py`）: `PING`, `INFO`, `BENCH`, `MODE`, `FAST`, `LOWMEM`, `PIE`, `THREADS`, `SPK`, `VOICE`, `READ`, `SAY`, `SPEAK` に対応し、Base64 波形転送により PC 側で Stage 3 一致検証を自動実行可能。
+- **USB シリアルプロトコル**（`serial_proto.cpp`, `tools/serial_cmd.py`）: `PING`, `INFO`（`voices=` 一覧含む）, `BENCH`, `MODE`, `FAST`, `LOWMEM`, `PIE`, `THREADS`, `SPK`, `VOICE`, `READ`, `SAY`, `SPEAK` に対応し、Base64 波形転送により PC 側で全収録話者の Stage 3 一致検証を自動実行可能。
 
 ---
 
@@ -336,7 +337,7 @@ Wi-Fi / BLE やユーザーアプリとの共存を見据え、内部 SRAM 消�
 
 M5Stack CoreP4X（ESP32-P4）向けに専用 Q4_1 / int8 PIE 推論エンジン（GEMM + 融合 Q4_1 展開＋マルチクエリ Attention + 16-bit BFP FFT）を設計・実装したことで、14.8M パラメータの日本語 TTS＋読み推定システムを外部サーバー不要の単体デバイス上で**モデル 10.49 MB（起動 3.14 秒・PSRAM 空き 18.0 MiB）・最大実時間 6.00 倍（合成 RTF 0.167 / 全体 RTF 0.227）**かつ**内部 SRAM 255 KiB の余裕**を残して動作させることに成功した。
 
-用途に応じて 4 モードおよび 3 量子化プロファイル（`--quant hybrid / q4 / q8`）を即座に使い分けられる構成となっている。
+用途に応じて 4 モード・3 量子化プロファイル（`--quant hybrid / q4 / q8`）・単一/マルチ話者パック（2 話者 10.49 MB / 4 話者 `yamato, mio, sasayaki, oneesan` 13.82 MB）を同一ファームウェアで即座に使い分けられる構成となっている。
 
 - **高音質優先**: `NORMAL` または `ECO`（PyTorch fp32 比 F0 2.41 cent・包絡 0.078 dB、合成 2.91〜2.97× 実時間、29.9 秒単文も 28.1 秒でリアルタイム）
 - **速度・長文・省メモリ優先（推奨デフォルト候補）**: `FAST+ECO`（合成 5.88〜5.94× 実時間、29.9 秒単文も 10.7 秒で生成、内部 SRAM 255 KiB 空き）
