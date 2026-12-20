@@ -11,7 +11,10 @@ set(CHIBI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../components/chibi")
 set(CHIBI_SRCS
     "${CHIBI_DIR}/src/text.cpp"
     "${CHIBI_DIR}/src/model_loader.cpp"
-    "${CHIBI_DIR}/src/kernels_c.cpp"
+    "${CHIBI_DIR}/src/runtime.cpp"
+    "${CHIBI_DIR}/src/kernels_ref.cpp"
+    "${CHIBI_DIR}/src/matmul_q8.cpp"
+    "${CHIBI_DIR}/src/matmul_q4.cpp"
     "${CHIBI_DIR}/src/nn_ops.cpp"
     "${CHIBI_DIR}/src/attention.cpp"
     "${CHIBI_DIR}/src/engine.cpp"

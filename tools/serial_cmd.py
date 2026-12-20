@@ -17,7 +17,6 @@
 """
 import argparse
 import base64
-import ctypes
 import sys
 import time
 from pathlib import Path
@@ -38,6 +37,8 @@ class Device:
         self.ser.close()
 
     def send(self, cmd: str):
+        time.sleep(0.02)
+        self.ser.reset_input_buffer()
         self.ser.write((cmd + "\n").encode("utf-8"))
         self.ser.flush()
 

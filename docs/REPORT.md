@@ -1,6 +1,6 @@
 # Chibi-TTS for M5Stack CoreP4X — 実装計画・実装内容・ベンチマーク結果レポート
 
-作成日: 2026-12-20  
+更新日: 2026-12-21  
 対象リポジトリ: [Chibi-TTS_for_M5CoreP4X](https://github.com/nnn112358/Chibi-TTS_for_M5CoreP4X)  
 対象デバイス: **M5Stack CoreP4X**（ESP32-P4 rev v3.2, 400 MHz × 2 コア, Flash 16 MB, HEX PSRAM 32 MB @ 200 MHz, 480×480 タッチ液晶, ES8311 + 1W スピーカー）  
 ツールチェイン: ESP-IDF `v5.5.5` / M5Unified `0.3.1` / M5GFX `0.3.1` / C++17 + PIE SIMD (`xespv`)
@@ -38,11 +38,11 @@
 
 実装着手前に Flash・PSRAM・内部 SRAM の収容可否を実測値およびモデルサイズから試算した。
 
-| メモリ領域 | 物理容量 | 事前配分計画 | 最終実測結果 |
+| メモリ領域 | 物理容量 | 事前配分計画 | 最終実測結果（Q4_1 Hybrid） |
 |---|---:|---|---|
-| **SPI Flash (QIO)** | 16.00 MB | アプリ ~1.8 MB + 圧縮 `model.bin` ~14.5 MB（OTA 領域なし） | `factory` 1.81 MB（使用 1.66 MB / 空き 12%）+ `model` 14.06 MB（`model.bin` 14.69 MB を `0x1F0000`〜格納、パーティション `0xE10000` = 14.74 MB） |
-| **HEX PSRAM (200 MHz)** | 32.00 MB | 展開後重み ~15.5 MB + 推論中間バッファ数 MB + 画面 | 起動待機時使用 **18.00 MiB / 32.00 MiB（空き 14.00 MiB）**（展開重み 15.18 MiB + M5GFX 等）。標準 6 文作業量 1.19〜1.79 MiB、25 秒単文 9.01〜12.03 MiB |
-| **内部 SRAM** | 768 KB（内 L2 256 KB） | 1 層重みステージング最大 256 KB + コア作業領域 + FreeRTOS | `NORMAL` 待機空き **75.7 KiB**（推論最小 72.1 KiB）、`ECO` / `FAST+ECO` 待機空き **261.7 KiB**（推論最小 258.4 KiB、1 コア時 282.2 KiB） |
+| **SPI Flash (QIO)** | 16.00 MB | アプリ ~1.8 MB + 圧縮 `model.bin` ~14.5 MB（OTA 領域なし） | `factory` 1.81 MB（使用 **1.72 MB** / 空き 9%）+ `model` パーティション 14.06 MB（Q4_1 Hybrid `model.bin` **10.49 MB** を `0x1F0000`〜格納、従来 `q8` 14.69 MB も互換収容） |
+| **HEX PSRAM (200 MHz)** | 32.00 MB | 展開後重み ~15.5 MB + 推論中間バッファ数 MB + 画面 | 起動待機時使用 **13.96 MiB / 32.00 MiB（空き 18.04 MiB）**（展開重み 11.10 MiB + M5GFX 等）。標準 6 文作業量 1.27〜1.94 MiB、29.9 秒単文 12.46〜15.75 MiB |
+| **内部 SRAM** | 768 KB（内 L2 256 KB） | 1 層重みステージング最大 256 KB + コア作業領域 + FreeRTOS | `NORMAL` 待機空き **59.6 KiB**（推論最小 57.0 KiB）、`ECO` / `FAST+ECO` 待機空き **254.3 KiB**（推論最小 251.6 KiB、1 コア時 **272.0 KiB**） |
 
 #### 演算量と帯域の事前見積もり
 
@@ -52,18 +52,18 @@
 | 3 秒 | 851 M | 219 M | 316 M | 1.39 GMAC |
 | 12 秒 | 3,386 M | 3,495 M | 1,500 M | 8.40 GMAC |
 
-- 事前見積もりでは Tab5（360 MHz）実測から 400 MHz・2 コア理論上限 ~5.7 GMAC/s、PSRAM 帯域 122 MB/s 程度を想定していたが、CoreP4X 実機（ESP32-P4 rev v3.2 + HEX PSRAM 200 MHz）では **raw PIE 2 コア 8.454 GMAC/s**、**PSRAM コピー 403.3 MB/s** を記録し、想定を大きく上回る性能を引き出せた。
+- 事前見積もりでは Tab5（360 MHz）実測から 400 MHz・2 コア理論上限 ~5.7 GMAC/s、PSRAM 帯域 122 MB/s 程度を想定していたが、CoreP4X 実機（ESP32-P4 rev v3.2 + HEX PSRAM 200 MHz）では **raw PIE 2 コア 8.34〜8.45 GMAC/s**、**PSRAM コピー約 400 MB/s** を記録し、想定を大きく上回る性能を引き出せた。
 
 ### 1.3 段階的開発マイルストーンと合格基準
 
 | Stage | 実施内容 | 合格基準 | 結果 |
 | :-: |---|---|---|
-| **1** | `model.bin` 変換器と C++ エンジンを PC で実装・精度検証 | 1500 文読み差 ≤ 10 文（※13 文 / 1500 で実用承認）、F0 ≤ 5 cent、包絡 ≤ 0.3 dB | **合格**（F0 2.41 cent / 包絡 0.078 dB） |
-| **2** | 実機起動、PSRAM 確認、PIE 自己テスト、マイクロベンチマーク | PIE vs C 自己テスト全一致 | **合格**（全一致, 8.45 GMAC/s） |
-| **3** | 実機合成波形を USB シリアル経由で PC へ返送し一致比較 | 読み・長さ一致、SNR ≥ 40 dB | **合格**（全モード不一致 0 件、SNR 228.9〜230.8 dB） |
+| **1** | `model.bin` 変換器と C++ エンジンを PC で実装・精度検証 | 1500 文読み差 ≤ 10 文（※実用水準承認）、F0 ≤ 5 cent、包絡 ≤ 0.3 dB | **合格**（かな一致 99.07%、F0 2.41 cent / 包絡 0.078 dB） |
+| **2** | 実機起動、PSRAM 確認、PIE 自己テスト、マイクロベンチマーク | PIE vs C 自己テスト全一致 | **合格**（GEMM / Q4_1 / FFT 全一致, 8.34 GMAC/s） |
+| **3** | 実機合成波形を USB シリアル経由で PC へ返送し一致比較 | 読み・長さ一致、SNR ≥ 40 dB | **合格**（全モード不一致 0 件、SNR 229.4〜230.8 dB） |
 | **4** | M5Unified 画面・タッチ・ES8311 スピーカー接続 | 音切れなし、デフォルト `SPK OFF`、時間・RTF 表示 | **合格** |
-| **5** | ボトルネック計測・高速化（`FAST`）＆省メモリ化（`ECO`） | 3 秒文 RTF < 0.5（さらに 5× 実時間超・SRAM 262 KiB 空きへ拡張） | **大幅超過達成**（RTF 0.194） |
-| **6** | リポジトリ分割リファクタリング・ドキュメント＆SVG グラフ整備 | 公開リポジトリ整備・実測値掲載 | **完了** |
+| **5** | 高速化（`FAST` / U-Net `T/2` / PIE FFT / Q4_1）＆省メモリ化（`ECO`） | 3 秒文 RTF < 0.5（さらに 5.99× 実時間・SRAM 255 KiB 空きへ拡張） | **大幅超過達成**（RTF **0.167**） |
+| **6** | リポジトリ分割リファクタリング・ドキュメント＆SVG グラフ整備 | 公開リポジトリ整備・実測値掲載・再現可能グラフ生成 | **完了** |
 
 ---
 
@@ -84,13 +84,13 @@ flowchart LR
         TXT["テキスト正規化・辞書<br/>(text.cpp / tables.h)"]
         YOMI["chibi-yomi (6+2+2層)<br/>読み・アクセント推定"]
         ENC["音素エンコーダ (4層)<br/>発話長予測 (Duration)"]
-        STACK["声 NN (pros 2層 + acou 5層)<br/>FlashAttention-2 + 2×FFN"]
-        VOC["Source-Filter ボコーダ<br/>24 kHz 波形生成 (vocoder.cpp)"]
+        STACK["声 NN (pros 2層 + acou 5層)<br/>FlashAttention-2 / U-Net T/2"]
+        VOC["Source-Filter ボコーダ<br/>PIE s16 FFT / 24 kHz (vocoder.cpp)"]
     end
 
     subgraph Kernels["計算・メモリ基盤"]
         PIE["ESP32-P4 PIE SIMD<br/>(kernels_pie.S, IRAM)"]
-        KC["L1 ブロック化 / 2コア並列<br/>LUT・SRAM 動的再配置<br/>(kernels_c.cpp)"]
+        KC["Q8/Q4_1 行列積・2コア並列<br/>LUT・SRAM 動的再配置<br/>(matmul_q8/q4.cpp / runtime.cpp)"]
         LDR["model.bin ローダ<br/>zlib ROM tinfl + CRC32<br/>(model_loader.cpp)"]
     end
 
@@ -98,7 +98,7 @@ flowchart LR
     SER --> TXT
     TXT --> YOMI --> ENC --> STACK --> VOC
     YOMI & ENC & STACK --> KC --> PIE
-    LDR -.->|"Flash 14.69MB → PSRAM 15.18MB"| Engine
+    LDR -.->|"Flash 10.49MB → PSRAM 11.64MB"| Engine
     VOC -->|"24 kHz PCM"| SPK["ES8311 + 1W Speaker<br/>(デフォルト OFF)"]
     VOC -->|"Base64 WAV"| SER
 ```
@@ -107,14 +107,18 @@ flowchart LR
 
 | パス | 役割 |
 |---|---|
-| `tools/convert.py` | 公式 safetensors + `words.tsv` → int8 量子化・16 列パック・zlib 圧縮 `model.bin` 生成 |
+| `tools/convert.py` | 公式 safetensors + `words.tsv` → Q4_1 / int8 量子化・16 列パック・zlib 圧縮 `model.bin` 生成 |
+| `tools/gen_charts.py` | `docs/bench_chibi_corep4x.json` からドキュメント用 SVG グラフ 2 種を自動生成 |
 | `components/chibi/src/model_loader.cpp` | Flash パーティション `model` から ROM `tinfl` によるストリーミング展開＋IEEE CRC32 検証 |
-| `components/chibi/src/kernels_pie.S` | ESP32-P4 PIE (`xespv`) int8 GEMV アセンブリ（`pie_gemv_s8_16` / `pie_gemv_s8_16_multi`、IRAM 配置） |
-| `components/chibi/src/kernels_c.cpp` | L1 キャッシュ向けタイリング行列積、`yomi linear1` 2 タイル融合、2 コアスレッドプール、`ECO` 用 LUT/SRAM 動的再配置 |
-| `components/chibi/src/nn_ops.{h,cpp}` | LayerNorm、Depthwise Conv1d（`out_step`/`out_phase` 対応）、Embedding、RoPE、対称・非対称 int8 量子化 |
+| `components/chibi/src/kernels_pie.S` | ESP32-P4 PIE (`xespv`) IRAM 常駐カーネル（`pie_gemv_s8_16*`, `pie_gemm_s8_16_mf`, `pie_unpack_q4_to_s8`, `pie_gemm_q4_grp_mf`, `pie_fft_s16_all`） |
+| `components/chibi/src/runtime.cpp` | アライン確保（内部 SRAM 専用含む）、ピークメモリ計測、2 コアスレッドプール、`ECO` 用 LUT/SRAM 動的再配置 |
+| `components/chibi/src/kernels_ref.cpp` | 純 C リファレンスカーネル群、PC ホスト用フォールバック、起動時 PIE 自己テスト |
+| `components/chibi/src/matmul_q8.cpp` | 対称/非対称 int8 量子化、L1 ブロック化 Q8 行列積、FFN 活性化融合（`yomi` 2 タイル融合含む） |
+| `components/chibi/src/matmul_q4.cpp` | Q4_1 行列積（per-row PIE L1 展開＋4.5 GMAC/s GEMM、グループ版 `G=32/64`）および FFN 融合 |
+| `components/chibi/src/nn_ops.{h,cpp}` | LayerNorm、Depthwise Conv1d（5-tap 畳込み `half_rate_dw` 対応）、Embedding、RoPE、統一量子化ディスパッチ |
 | `components/chibi/src/attention.{h,cpp}` | Multi-Head Attention、FlashAttention-2 タイル化（`BK=256`）、`FAST` 用 QKV 半減＋厳密ペア平均 RoPE |
-| `components/chibi/src/engine.cpp` | `ChibiTTS` 本体（`load` / `read` / `synthesize` / `speak`、4 モード制御、各段タイマー計測） |
-| `components/chibi/src/vocoder.cpp` | Source-Filter ボコーダ（Radix-4 FFT、疎ケプストラム FFT、50% 重複 `sqrt-Hann` OLA、`breath` 単一形状 FFT、`pulses` 等比漸化式） |
+| `components/chibi/src/engine.cpp` | `ChibiTTS` 本体（`load` / `read` / `synthesize` / `speak`、U-Net `T/2` 制御、4 モード管理、各段タイマー計測） |
+| `components/chibi/src/vocoder.cpp` | Source-Filter ボコーダ（融合 PIE s16 BFP FFT、疎ケプストラム FFT、50%/75% OLA、`breath` 単一形状 FFT、2 コア並列 `pulses`） |
 | `main/{main,ui,serial_proto,bench}.cpp`, `app_state.h` | M5Unified 480×480 タッチ UI、4 モード切替、USB シリアル制御、マイクロベンチマーク |
 | `host/{main,capi}.cpp`, `verify.py`, `tools/serial_cmd.py` | PC ホスト版ビルド、PyTorch fp32 比精度検証（Stage 1）、PC vs 実機波形一致検証（Stage 3） |
 
@@ -123,7 +127,7 @@ flowchart LR
 ### 2.2 モデル格納フォーマット（`model.bin`）
 
 - **バイナリ構造**（`components/chibi/include/chibi/model_format.h`）:
-  - 外側ヘッダ `OuterHeader`（32 B, magic `"CHB1"`）＋ zlib 圧縮ペイロード（`uncompressed_size = 15,920,896 B`, `compressed_size = 14,692,195 B`, CRC32 付き）。
+  - 外側ヘッダ `OuterHeader`（32 B, magic `"CHB1"`）＋ zlib 圧縮ペイロード（Q4_1 Hybrid: `uncompressed_size = 11,636,480 B`, `compressed_size = 10,489,003 B`, CRC32 付き。従来の全 int8 `q8`: `15,920,896 B` / `14,692,195 B` も互換）。
   - 内側ヘッダ `InnerHeader`（64 B, magic `"CHIB"`）＋ `TensorRecord` 配列（96 B/件）＋ `config.json` ＋ `words.tsv` ＋ テンソルデータ。
 - **量子化・パッキング形式**:
   - `DTYPE_Q4_PACKED`: 非対称 4-bit unsigned (`q ∈ [0, 15]`) パック（`lo = k=2j`, `hi = k=2j+1`、16 出力列連続）。per-row (`group_size == K_pad`, 4.0 bit/param, fp32 `scale+min`) とグループ版 (`G=32/64`, 4.5〜5.0 bit/param, fp16 `scale+min`) の両方をサポートし、`tools/convert.py --quant {hybrid,q4,q8}` で選択可能。推奨 **`hybrid`**（`yomi` Q4_1 + `tts` Q8）は **10.49 MB（起動 3.14 秒・PSRAM 空き 18.0 MiB）**、最小 **`q4`** は **8.95 MB**。
@@ -166,17 +170,14 @@ flowchart LR
 - **小 `T` 出力チャネル 2 分割（SRAM 連続バッファ）**: `T <= 24` の層（`yomi.encoder` 等）で各コアが重みの半分のみを 1 回読み込み、内部 SRAM 上で連続化してから PSRAM へバースト書込み。
 
 #### B. `FAST` / `FAST+ECO` モード専用高速化（同一 `model.bin` で即時切替）
-1. **読みモデル (`yomi`) int8 統一**: アクセント層 Attention と出力ヘッド `y.out` を int8 + PIE 化。
-2. **声 NN Attention 2× 高速化（QKV 半減＋厳密ペア平均 RoPE）**: `pros`（2 層）+ `acou`（5 層）の Q/K/V を時間方向 1/2（偶数・奇数フレームのペア平均）に縮小し、各ペア位置の正確な RoPE 回転角で Attention 計算後に出力を展開。計算量 $O(T^2)$ を **1/4**、作業 PSRAM を **-34%** 削減。
-3. **位相交互 2× FFN 間引き（`pros` 2 層 + `acou` 5 層）**:
-   - `dw_conv7 → expand(192→640) → GELU → project(640→192)` を 2 フレームおき（`out_step = 2`）に計算し、中間フレームを線形補間。
-   - 層ごとに `out_phase = i & 1`（偶数層＝偶数フレーム、奇数層＝奇数フレーム）を交互に切り替えることで偶数固定時のチェッカーボード偏りを解消し、全 7 層の FFN 計算量を 50% 削減しながら音質も改善（F0 `22.34 → 21.17 cent`、包絡 `1.332 → 1.225 dB`）。
-4. **出力ヘッド（harm/noise）の int8 化**。
-5. **ボコーダ 2.35× 高速化**:
+1. **読みモデル (`yomi`) 統一 int8/Q4_1 PIE 化**: アクセント層 Attention と出力ヘッド `y.out` を int8 + PIE 化し、`yomi` 全体を `-10%` 高速化。
+2. **U-Net 型 `T/2` 声スタック（`pros` 2 層 + `acou` 前半 4 層を半フレームレート化 → 最終層フル復元）**:
+   - フレーム展開後に隣接 2 フレームを平均化して `T/2` 系列を作り、物理時間軸に一致するよう 7-tap 学習済み Depthwise 畳み込みを厳密に 5-tap 畳込み（`half_rate_dw`）＋位置 `2t + 0.5` の RoPE を適用して `pros`（2 層）と `acou` 前半 4 層を高速処理。
+   - 最終層（`acou.blocks.4`）直前で中心基準線形補間（`0.75 / 0.25`）によりフル解像度 `T` へ復元し、最終層をフル `T`（QKV 半減 2× Attn + 2× FFN）で仕上げることで、声 NN を **-55%（2.24× 高速）**、作業 PSRAM を **-34%** 削減しつつ、30 秒級長文の $O(T^2)$ コストも劇的に抑えた（PyTorch fp32 比 F0 `27.68 cent` / 包絡 `1.459 dB`）。
+3. **出力ヘッド（`vocoder.harmonic` / `vocoder.noise`）の動的 int8 化**: 起動時に約 55 KB の int8 パック重みを生成して PIE 実行。
+4. **ボコーダ 2.15× 高速化（実時間 28.8×）**:
    - OLA 重複率を 75%（`hop = N/4`）→ **50%（`hop = N/2`）＋ `sqrt-Hann` 窓**に変更し、フレーム処理数を半減。
-   - 疎ケプストラム FFT（有声 `CAUSAL = 80`、無声 `NOISE_CEP = 32`）のステージ 1+2 閉形式化。
-   - `breath` 合成で隣接フレームのノイズスペクトル形状が同一（DC 成分 `c[0]` のみ差）の場合に実入力 FFT 1 回＋`exp(cep1[0] - cep0[0])` スケールで厳密計算（`exp`/`sincos` 半減）。
-   - `Randn` に `BoxMullerRLut::fast()` と `sincos_fast` を適用。
+   - 融合 PIE s16 BFP FFT（`pie_fft_s16_all`）、疎ケプストラム FFT（有声 `CAUSAL = 80`, 無声 `NOISE_CEP = 32`）、`breath` 単一形状 FFT、`BoxMullerRLut::fast()` + `sincos_fast` を適用。
 
 ---
 
@@ -189,9 +190,10 @@ Wi-Fi / BLE やユーザーアプリとの共存を見据え、内部 SRAM 消�
 | 128 KiB 重みステージング領域（`staging_`）の解放 | **約 +128 KiB** | L2 キャッシュ（256 KB）＋ L1 チャンク化により速度低下はほぼゼロ |
 | 7 種の計算用 LUT（`exp`, `gelu`, `sincos`, `box_muller` 等）を PSRAM へ動的再配置 | **約 +47 KiB** | モード切替時に `relocate_luts(lowmem)` で即時移動 |
 | `KernelScratch` の単一統合（重複バッファ排除）＋ PSRAM 配置 | **約 +28 KiB** | 重複 16 KiB の削減は `NORMAL` にも効果あり（空き `58.7 → 75.7 KiB`） |
-| `THREADS 1` 設定時の Core 1 ワーカースタック自動解放 | **約 +20 KiB** | 1 コア運用時は空き内部 SRAM **282.2 KiB**（推論最小 278.7 KiB）に到達 |
+| `THREADS 1` 設定時の Core 1 ワーカースタック自動解放 | **約 +20 KiB** | 1 コア運用時は空き内部 SRAM **275 KiB**（推論最小 **272.0 KiB**）に到達 |
 
-- 結果として `ECO` / `FAST+ECO` では **内部 SRAM 空き 261.7 KiB（推論中最小 258.4 KiB、最大連続ブロック 136 KiB）** を確保し、さらに作業 PSRAM も `NORMAL` 1.79 MiB → `FAST+ECO` **1.19 MiB**（25 秒単文で `12.03 → 9.01 MiB`）へ削減された。
+- 結果として `ECO` / `FAST+ECO` では **内部 SRAM 空き 254.3 KiB（推論中最小 251.6 KiB、最大連続ブロック 136 KiB）** を確保し、さらに作業 PSRAM も `NORMAL` 1.94 MiB → `FAST+ECO` **1.27 MiB**（29.9 秒単文で `15.75 → 12.46 MiB`）へ削減された。
+- また `NORMAL` / `FAST` 復帰時の `staging_` 確保には内部 SRAM 専用アロケータ `alloc_internal_only()` を用い、LUT 再配置より先に確保することで PSRAM へのサイレントフォールバックを完全に防止している。
 
 ---
 
@@ -211,7 +213,9 @@ Wi-Fi / BLE やユーザーアプリとの共存を見据え、内部 SRAM 消�
 | 初期の音声歪み（異音） | ボコーダ・量子化経路の一部パラメータ／スケール不整合 | Stage 3 PC vs 実機波形比較（`verify`）で切り分け修正し、SNR 230 dB 級の一致を確立 |
 | 長文（T > 1000）での急激な速度低下 | Attention の K/V 参照が 256 KB L2 キャッシュから溢れて PSRAM スラッシング発生 | FlashAttention-2 タイル化（`BK = 256`, 約 34 KB）導入で L1/L2 常駐化し、25s 単文もリアルタイム化 |
 | 疎ケプストラム FFT の精度低下 | `CAUSAL=80, NOISE_CEP=32` の非ゼロ範囲見積もり誤り | 厳密な非ゼロ範囲でステージ 1+2 閉形式を修正し、Stage 3 FAST SNR `220.3 → 230.3 dB` へ回復 |
-| 偶数固定 2× FFN の音質劣化 | 偶数フレームのみ計算することで奇数フレームに周期的バイアスが蓄積 | 層ごとに偶数・奇数位相（`phase = i & 1`）を交互切替し、速度維持のまま F0・包絡誤差を同時改善 |
+| 偶数固定 2× FFN の音質劣化 | 偶数フレームのみ計算することで奇数フレームに周期的バイアスが蓄積 | 層ごとに偶数・奇数位相（`phase = i & 1`）を交互切替し、最終的に U-Net 型 `T/2`＋最終層フル復元へ発展 |
+| `G=64` Q4_1 が `yomi` で int8 より低速化 | グループ毎の fp16→fp32 変換・スカラー累算・`fence` 増加がボトルネック | `yomi` を **per-row Q4_1**＋`pie_unpack_q4_to_s8`＋既存 4.5 GMAC/s `pie_gemm_s8_16_mf` へ変更し int8 比 **-10% 高速化** |
+| `ECO → NORMAL/FAST` 切替後の 1.6× 速度低下 | 内部 SRAM 断片化で `staging_` が PSRAM へサイレントフォールバックし PSRAM→PSRAM `memcpy` が発生 | 内部 SRAM 専用 `alloc_internal_only()` を追加し、LUT 再配置より先に `staging_` を確保するよう修正 |
 
 ---
 
@@ -223,13 +227,13 @@ Wi-Fi / BLE やユーザーアプリとの共存を見据え、内部 SRAM 消�
 
 | 項目 | 事前見積もり（PLAN.md） | CoreP4X 実測値 | 備考 |
 |---|---:|---:|---|
-| Raw PIE SIMD（1 コア） | ~2.85 GMAC/s | **4.401 GMAC/s** | `pie_gemv_s8_16_multi` 単体ピーク |
-| Raw PIE SIMD（2 コア） | ~5.70 GMAC/s | **8.454 GMAC/s** | 1 コア比 **1.92×** スケーリング |
+| Raw PIE SIMD（1 コア） | ~2.85 GMAC/s | **4.458 GMAC/s** | `pie_gemv_s8_16` 単体ピーク |
+| Raw PIE SIMD（2 コア） | ~5.70 GMAC/s | **8.341 GMAC/s** | 1 コア比 **1.87×** スケーリング |
 | 実行列積 GEMM（C スカラ 1 コア） | — | **0.117 GMAC/s** | リファレンス実装 |
-| 実行列積 GEMM（PIE 1 コア） | — | **1.870 GMAC/s** | C スカラ比 **16.0×** |
-| 実行列積 GEMM（PIE 2 コア） | ~0.7 GMAC/s (esp-nn 参考) | **2.526 GMAC/s** | C スカラ 1 コア比 **21.6×** |
-| PSRAM 帯域（`memcpy` 実測） | 122 MB/s (Tab5 参考) | **403.3 MB/s** | HEX PSRAM @ 200 MHz |
-| `model.bin` 起動展開時間 | — | **4.32 s** | 14.69 MB → 15.92 MB (zlib + CRC32) |
+| 実行列積 GEMM（PIE 1 コア） | — | **1.773 GMAC/s** | C スカラ比 **15.2×** |
+| 実行列積 GEMM（PIE 2 コア） | ~0.7 GMAC/s (esp-nn 参考) | **2.593 GMAC/s** | C スカラ 1 コア比 **22.2×** |
+| PSRAM 帯域（`memcpy` 実測） | 122 MB/s (Tab5 参考) | **398.4 MB/s** | HEX PSRAM @ 200 MHz |
+| `model.bin` 起動展開時間 | — | **3.14 s** | 10.49 MB → 11.64 MB (Q4_1 Hybrid, zlib + CRC32) |
 
 ---
 

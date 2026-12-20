@@ -82,7 +82,7 @@ struct Options {
     float speed = 1.0f, pitch_shift = 0.0f, pitch_range = 1.0f;
     uint32_t seed = 0;
     bool skip_phase_noise = false;  // 位相ジッタ省略オプション
-    bool fast_mode = false;         // 高速モード（2×間引きグローバル注意・int8ヘッド・50%重複ボコーダ）
+    bool fast_mode = false;         // 高速モード（U-Net T/2 声スタック・int8 ヘッド・50% 重複ボコーダ）
 };
 
 struct ModelBuffer {

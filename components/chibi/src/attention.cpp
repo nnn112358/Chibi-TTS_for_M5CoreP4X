@@ -210,30 +210,8 @@ void attention_q8_prequant(const int8_t *q_in_q, const float *q_in_s, int Tq,
     int q_stride = 0, kv_stride = 0;
 
     auto matmul_in = [&](const int8_t *xq, const float *xs, int T_rows, int row_off, int N_out, float *dst, int dst_stride) {
-        const float *bp = in_b ? (in_b + row_off) : nullptr;
-        if (in_w.dtype == DTYPE_Q4_PACKED && in_w.group_size == in_w.cols_pad) {
-            const int blk_off = row_off / 16;
-            const size_t blk_bytes = (size_t)in_w.cols_pad * 8;
-            matmul_q4_row_packed(xq, xs, nullptr, T_rows, in_w.cols_pad,
-                                 in_w.u8() + (size_t)blk_off * blk_bytes,
-                                 in_w.scale + row_off, in_w.scale + in_w.rows_pad + row_off,
-                                 nullptr, bp, N_out, align16(N_out), dst, dst_stride, staging, staging_bytes, false);
-        } else if (in_w.dtype == DTYPE_Q4_PACKED) {
-            const int G = in_w.group_size;
-            const int n_groups = in_w.cols_pad / G;
-            const int blk_off = row_off / 16;
-            const size_t blk_bytes = (size_t)n_groups * (size_t)G * 8;
-            const size_t blk_sm_u16 = (size_t)n_groups * 32;
-            matmul_q4_packed(xq, xs, nullptr, T_rows, in_w.cols_pad, G,
-                             in_w.u8() + (size_t)blk_off * blk_bytes,
-                             in_w.scale_f16() + (size_t)blk_off * blk_sm_u16,
-                             nullptr, bp, N_out, align16(N_out), dst, dst_stride, staging, staging_bytes, false);
-        } else {
-            const size_t w_off = (size_t)(row_off / 16) * (size_t)in_w.cols_pad * 16;
-            matmul_q8_packed(xq, xs, nullptr, T_rows, in_w.cols_pad,
-                             in_w.i8() + w_off, in_w.scale + row_off, nullptr, bp,
-                             N_out, align16(N_out), dst, dst_stride, staging, staging_bytes, false);
-        }
+        matmul_packed(xq, xs, nullptr, T_rows, in_w, in_b, dst, dst_stride,
+                      staging, staging_bytes, row_off, N_out, false);
     };
 
     if (pre_halved_qkv) {

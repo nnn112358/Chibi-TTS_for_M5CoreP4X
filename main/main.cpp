@@ -59,6 +59,14 @@ void apply_mode(RunMode m, bool update_status) {
 
 namespace {
 
+void float_to_pcm16(const std::vector<float> &wave, float scale, std::vector<int16_t> &pcm) {
+    pcm.resize(wave.size());
+    for (size_t i = 0; i < wave.size(); i++) {
+        float v = std::max(-1.f, std::min(1.f, wave[i] * scale));
+        pcm[i] = (int16_t)std::lrintf(v * 32767.f);
+    }
+}
+
 void print_time_line(const chibi::Timings &t, double dur, double rtf, bool fast_mode, bool low_mem, size_t psram_before) {
     size_t min_psram = chibi::mem_min_free_psram();
     size_t min_int = chibi::mem_min_free_internal();
@@ -140,11 +148,7 @@ void tts_worker_task(void *) {
 
                 if (req->play && !wave.empty()) {
                     auto &pcm = pcm_buf[buf_idx];
-                    pcm.resize(wave.size());
-                    for (size_t i = 0; i < wave.size(); i++) {
-                        float v = std::max(-1.f, std::min(1.f, wave[i]));
-                        pcm[i] = (int16_t)std::lrintf(v * 32767.f);
-                    }
+                    float_to_pcm16(wave, 1.0f, pcm);
                     M5.Speaker.playRaw(pcm.data(), pcm.size(), chibi::RATE, false, 1, 0, true);
                     buf_idx ^= 1;
                 }
@@ -198,11 +202,7 @@ void tts_worker_task(void *) {
                             vTaskDelay(pdMS_TO_TICKS(10));
                         }
                         auto &pcm = pcm_buf[buf_idx];
-                        pcm.resize(wave.size());
-                        for (size_t i = 0; i < wave.size(); i++) {
-                            float v = std::max(-1.f, std::min(1.f, wave[i] * scale));
-                            pcm[i] = (int16_t)std::lrintf(v * 32767.f);
-                        }
+                        float_to_pcm16(wave, scale, pcm);
                         M5.Speaker.playRaw(pcm.data(), pcm.size(), chibi::RATE, false, 1, 0, false);
                         buf_idx ^= 1;
                     }

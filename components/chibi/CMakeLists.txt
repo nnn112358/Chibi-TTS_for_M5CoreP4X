@@ -1,7 +1,10 @@
 set(CHIBI_SRCS
     "src/text.cpp"
     "src/model_loader.cpp"
-    "src/kernels_c.cpp"
+    "src/runtime.cpp"
+    "src/kernels_ref.cpp"
+    "src/matmul_q8.cpp"
+    "src/matmul_q4.cpp"
     "src/nn_ops.cpp"
     "src/attention.cpp"
     "src/engine.cpp"

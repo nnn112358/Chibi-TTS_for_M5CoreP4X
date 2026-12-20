@@ -372,6 +372,64 @@ void linear_f32(const float *x, int T, const TensorView &w, const float *bias, f
     }
 }
 
+void matmul_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T,
+                   const TensorView &w, const float *bias, float *out, int out_stride,
+                   int8_t *staging, size_t staging_bytes,
+                   int row_offset, int row_count, bool add_to_out) {
+    const int K_pad = w.cols_pad;
+    const int N = (row_count < 0) ? w.rows : row_count;
+    const int N_pad = align16(N);
+    const int block_off = row_offset / 16;
+    const float *rs_ptr = (x_mid && w.row_sum) ? (w.row_sum + row_offset) : nullptr;
+    const float *b_ptr = bias ? (bias + row_offset) : nullptr;
+
+    if (w.dtype == DTYPE_Q4_PACKED && w.group_size == K_pad) {
+        const size_t blk_bytes = (size_t)K_pad * 8;
+        matmul_q4_row_packed(x_q, x_scale, x_mid, T, K_pad,
+                             w.u8() + (size_t)block_off * blk_bytes,
+                             w.scale + row_offset, w.scale + w.rows_pad + row_offset,
+                             rs_ptr, b_ptr, N, N_pad,
+                             out, out_stride, staging, staging_bytes, add_to_out);
+    } else if (w.dtype == DTYPE_Q4_PACKED) {
+        const int G = w.group_size;
+        const int n_groups = K_pad / G;
+        const size_t blk_bytes = (size_t)n_groups * (size_t)G * 8;
+        const size_t blk_sm_u16 = (size_t)n_groups * 32;
+        matmul_q4_packed(x_q, x_scale, x_mid, T, K_pad, G,
+                         w.u8() + (size_t)block_off * blk_bytes,
+                         w.scale_f16() + (size_t)block_off * blk_sm_u16,
+                         rs_ptr, b_ptr, N, N_pad,
+                         out, out_stride, staging, staging_bytes, add_to_out);
+    } else {
+        const int8_t *w_ptr = w.i8() + (size_t)block_off * K_pad * 16;
+        matmul_q8_packed(x_q, x_scale, x_mid, T, K_pad,
+                         w_ptr, w.scale + row_offset, rs_ptr, b_ptr, N, N_pad,
+                         out, out_stride, staging, staging_bytes, add_to_out);
+    }
+}
+
+void matmul_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T,
+                            const TensorView &w, const float *bias, ActKind act,
+                            int8_t *out_q, float *out_scale, float *out_mid,
+                            int8_t *staging, size_t staging_bytes) {
+    const int K_pad = w.cols_pad;
+    const int N = w.rows;
+    const float *rs_ptr = (x_mid && w.row_sum) ? w.row_sum : nullptr;
+    if (w.dtype == DTYPE_Q4_PACKED && w.group_size == K_pad) {
+        matmul_q4_row_fused_act_quant(x_q, x_scale, x_mid, T, K_pad,
+                                      w.u8(), w.scale, w.scale + w.rows_pad, rs_ptr, bias,
+                                      N, act, out_q, out_scale, out_mid, staging, staging_bytes);
+    } else if (w.dtype == DTYPE_Q4_PACKED) {
+        matmul_q4_fused_act_quant(x_q, x_scale, x_mid, T, K_pad, w.group_size,
+                                  w.u8(), w.scale_f16(), rs_ptr, bias,
+                                  N, act, out_q, out_scale, out_mid, staging, staging_bytes);
+    } else {
+        matmul_q8_fused_act_quant(x_q, x_scale, x_mid, T, K_pad,
+                                  w.i8(), w.scale, rs_ptr, bias,
+                                  N, act, out_q, out_scale, out_mid, staging, staging_bytes);
+    }
+}
+
 void linear_q8(const float *x, int T, const TensorView &w, const float *bias, float *out,
                int8_t *staging, size_t staging_bytes,
                int row_offset, int row_count, bool asym, bool add_to_out) {
@@ -382,10 +440,6 @@ void linear_q8(const float *x, int T, const TensorView &w, const float *bias, fl
     const int K = w.cols;
     const int K_pad = w.cols_pad;
     const int N = (row_count < 0) ? w.rows : row_count;
-    const int N_pad = align16(N);
-    const int block_off = row_offset / 16;
-    const float *rs_ptr = (asym && w.row_sum) ? (w.row_sum + row_offset) : nullptr;
-    const float *b_ptr = bias ? (bias + row_offset) : nullptr;
 
     AlignedBuf<int8_t> x_q((size_t)T * K_pad, false);
     AlignedBuf<float> x_s((size_t)T, false);
@@ -399,30 +453,8 @@ void linear_q8(const float *x, int T, const TensorView &w, const float *bias, fl
         }
     });
 
-    if (w.dtype == DTYPE_Q4_PACKED && w.group_size == K_pad) {
-        const size_t blk_bytes = (size_t)K_pad * 8;
-        matmul_q4_row_packed(x_q.data(), x_s.data(), asym ? x_m.data() : nullptr, T, K_pad,
-                             w.u8() + (size_t)block_off * blk_bytes,
-                             w.scale + row_offset, w.scale + w.rows_pad + row_offset,
-                             rs_ptr, b_ptr, N, N_pad,
-                             out, N, staging, staging_bytes, add_to_out);
-    } else if (w.dtype == DTYPE_Q4_PACKED) {
-        const int G = w.group_size;
-        const int n_groups = K_pad / G;
-        const size_t blk_bytes = (size_t)n_groups * (size_t)G * 8;
-        const size_t blk_sm_u16 = (size_t)n_groups * 32;
-        matmul_q4_packed(x_q.data(), x_s.data(), asym ? x_m.data() : nullptr, T, K_pad, G,
-                         w.u8() + (size_t)block_off * blk_bytes,
-                         w.scale_f16() + (size_t)block_off * blk_sm_u16,
-                         rs_ptr, b_ptr, N, N_pad,
-                         out, N, staging, staging_bytes, add_to_out);
-    } else {
-        const int8_t *w_ptr = w.i8() + (size_t)block_off * K_pad * 16;
-        const float *ws_ptr = w.scale + row_offset;
-        matmul_q8_packed(x_q.data(), x_s.data(), asym ? x_m.data() : nullptr, T, K_pad,
-                         w_ptr, ws_ptr, rs_ptr, b_ptr, N, N_pad,
-                         out, N, staging, staging_bytes, add_to_out);
-    }
+    matmul_packed(x_q.data(), x_s.data(), asym ? x_m.data() : nullptr, T,
+                  w, bias, out, N, staging, staging_bytes, row_offset, row_count, add_to_out);
 }
 
 void conv1d_k3_q8(const float *x, int T, int in_c, const TensorView &w, const float *bias,

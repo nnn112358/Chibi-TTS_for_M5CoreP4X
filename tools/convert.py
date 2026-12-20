@@ -1,10 +1,10 @@
 # Chibi-TTS for M5Stack CoreP4X (ESP32-P4)
 # Author: @nnn112358 (https://github.com/nnn112358)
 # SPDX-License-Identifier: Apache-2.0
-"""公式の fp32 重み (safetensors) → CoreP4X / ホスト共用 model.bin（int8、並べ替え、zlib 圧縮）。
+"""公式の fp32 重み (safetensors) → CoreP4X / ホスト共用 model.bin（Q4_1 / int8、16 列パック、zlib 圧縮）。
 
-  uv run --no-project --with numpy python tools/convert.py \
-      --weights ../../../../repos/chibi-weights --out model.bin
+  uv run --no-project --with numpy python3 tools/convert.py \
+      --weights /path/to/chibi-weights --quant hybrid --out model.bin
 
 フォーマット:
   外側コンテナ (32B):
@@ -18,12 +18,15 @@
       config_offset (4B), config_size (4B), words_offset (4B), words_size (4B),
       total_size (4B), reserved[7] (28B)
     Tensor TOC (num_tensors × 96B):
-      name[64], dtype (0=F32, 1=Q8_PACKED, 2=Q8_ROW), rows, cols, rows_pad, cols_pad,
-      data_offset, scale_offset, reserved
+      name[64], dtype (0=F32, 1=Q8_PACKED, 2=Q8_ROW, 3=Q8_BLK32, 4=Q4_PACKED),
+      rows, cols, rows_pad, cols_pad, data_offset, scale_offset, reserved (= Q4 group_size)
     Data (各エントリ 16B アライン):
       - F32: float32[rows * cols]
       - Q8_PACKED: int8[rows_pad/16, cols_pad, 16] + scale float32[rows_pad]
-      - Q8_ROW: int8[rows, cols] + scale float32[rows]
+      - Q8_BLK32:  int8[rows, cols] + scale float32[rows, cols/32]
+      - Q4_PACKED:
+          per-row (reserved == cols_pad): uint8[rows_pad/16, cols_pad/2, 16] + fp32[2, rows_pad]
+          group   (reserved == 32 or 64): uint8[rows_pad/16, cols_pad/G, G/2, 16] + fp16[rows_pad/16, cols_pad/G, 2, 16]
     config.tsv, words.tsv
 """
 import argparse
@@ -346,7 +349,7 @@ def main():
     p.add_argument("--out", type=Path, default=HERE.parent / "model.bin")
     p.add_argument("--level", type=int, default=9, help="zlib 圧縮レベル (0=無圧縮, 9=最大)")
     p.add_argument("--quant", choices=("q8", "hybrid", "q4"), default="hybrid",
-                   help="量子化モード: q8=全int8, hybrid=yomi Q4_1(G=64)+tts int8 (推奨), q4=全Q4_1")
+                   help="量子化モード: hybrid=yomi per-row Q4_1 + tts Q8 (推奨), q4=全 Q4_1 (最小), q8=全 int8")
     a = p.parse_args()
     build_model_bin(a.weights, a.out, a.level, a.quant)
 

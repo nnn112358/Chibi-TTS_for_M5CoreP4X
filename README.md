@@ -147,17 +147,20 @@ Chibi-TTS_for_M5CoreP4X/
 ├── components/chibi/           # 共有 C++17 推論エンジン（PC・ESP32-P4 共用）
 │   ├── include/chibi/          # 公開 API (chibi.h / kernels.h / fast_math.h / model_format.h)
 │   └── src/
-│       ├── engine.cpp          # ChibiTTS 本体 (load / read / synthesize / speak)
+│       ├── engine.cpp          # ChibiTTS 本体 (load / read / synthesize / speak / U-Net T/2)
 │       ├── attention.h/.cpp    # Multi-Head Attention / FlashAttention-2 / FAST QKV 半減
-│       ├── nn_ops.h/.cpp       # LayerNorm / Depthwise Conv / Linear / Embedding / RoPE
-│       ├── kernels_c.cpp       # L1 ブロック化行列積・2 コア並列・LUT/SRAM 動的再配置
-│       ├── kernels_pie.S       # ESP32-P4 PIE SIMD (xespv) int8 GEMV (IRAM 配置)
-│       ├── vocoder.cpp         # Source-Filter ボコーダ (Radix-4 / 疎ケプストラム FFT / OLA)
+│       ├── nn_ops.h/.cpp       # LayerNorm / Depthwise Conv / Linear / 量子化ディスパッチ / RoPE
+│       ├── runtime.cpp         # アライン確保・ピーク計測・2 コア並列・LUT 動的再配置
+│       ├── matmul_q8.cpp       # int8 量子化・L1 ブロック化 Q8 GEMM・FFN 活性化融合
+│       ├── matmul_q4.cpp       # Q4_1 (per-row / G=32,64) 行列積・PIE L1 展開融合
+│       ├── kernels_ref.cpp     # 純 C リファレンスカーネル・ホスト用フォールバック・PIE 自己テスト
+│       ├── kernels_pie.S       # ESP32-P4 PIE SIMD (xespv): Q4_1 展開 / int8 GEMM / 16-bit BFP FFT
+│       ├── vocoder.cpp         # Source-Filter ボコーダ (PIE s16 FFT / 疎ケプストラム / OLA)
 │       ├── model_loader.cpp    # model.bin zlib ストリーミング展開 + CRC32 検証
 │       └── text.cpp / tables.h # 日本語正規化・辞書置換・音素/アクセント記号化
 ├── main/                       # CoreP4X アプリ層 (main / app_state / ui / serial_proto / bench)
 ├── host/                       # PC ホスト版ビルド & 精度検証 (verify.py)
-├── tools/                      # model.bin 変換 (convert.py) & シリアル CLI (serial_cmd.py)
+├── tools/                      # model.bin 変換 (convert.py)・シリアル CLI (serial_cmd.py)・SVG 生成 (gen_charts.py)
 └── docs/                       # レポート (REPORT.md)、実測 JSON、SVG グラフ
 ```
 

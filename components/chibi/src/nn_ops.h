@@ -6,6 +6,7 @@
 #include "chibi/fast_math.h"
 #include "chibi/kernels.h"
 #include "chibi/model_format.h"
+#include "matmul_internal.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -28,14 +29,6 @@ constexpr int ROTARY = 24;
 constexpr float LN_EPS = 1e-5f;
 
 inline int align16(int n) { return (n + 15) & ~15; }
-
-inline int balanced_chunk(int T, int max_chunk) {
-    if (get_num_threads() <= 1 || T <= 1) return max_chunk;
-    int n_chunks = (T + max_chunk - 1) / max_chunk;
-    if (n_chunks < 2) n_chunks = 2;
-    else if (n_chunks & 1) n_chunks++;
-    return std::min(max_chunk, std::max(1, (T + n_chunks - 1) / n_chunks));
-}
 
 template <typename T>
 struct AlignedBuf {
@@ -112,6 +105,17 @@ void add_inplace(float *dst, const float *src, size_t n);
 void apply_gelu_inplace(float *x, size_t n);
 void embed_lookup(const TensorView &w, const int *ids, int T, float *out, bool accumulate);
 void embed_add_broadcast(const TensorView &w, int id, int T, float *out);
+
+// 量子化済み入力 X_q → TensorView (Q4_1 per-row / Q4_1 group / Q8) 統一ディスパッチ
+void matmul_packed(const int8_t *x_q, const float *x_scale, const float *x_mid, int T,
+                   const TensorView &w, const float *bias, float *out, int out_stride,
+                   int8_t *staging, size_t staging_bytes,
+                   int row_offset = 0, int row_count = -1, bool add_to_out = false);
+
+void matmul_fused_act_quant(const int8_t *x_q, const float *x_scale, const float *x_mid, int T,
+                            const TensorView &w, const float *bias, ActKind act,
+                            int8_t *out_q, float *out_scale, float *out_mid,
+                            int8_t *staging, size_t staging_bytes);
 
 void linear_f32(const float *x, int T, const TensorView &w, const float *bias, float *out,
                 int8_t *staging = nullptr, size_t staging_bytes = 0);

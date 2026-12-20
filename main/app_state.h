@@ -18,8 +18,8 @@ namespace corep4x {
 // 4 動作モード: NORMAL / FAST / ECO / FAST+ECO
 enum RunMode : int {
     MODE_NORMAL   = 0,  // 標準（高音質・SRAM 128KB ステージング）
-    MODE_FAST     = 1,  // 高速（2× 間引き Attn・50% 重複ボコーダ・SRAM 128KB）
-    MODE_ECO      = 2,  // 省メモリ（高音質・SRAM ステージング/LUT 解放 +203KB 空き）
+    MODE_FAST     = 1,  // 高速（U-Net T/2 声スタック・50% 重複ボコーダ・SRAM 128KB）
+    MODE_ECO      = 2,  // 省メモリ（高音質・SRAM ステージング/LUT 解放で約 255KB 空き）
     MODE_FAST_ECO = 3,  // 高速＋省メモリ（最速・最小メモリ）
 };
 
