@@ -200,7 +200,7 @@ Wi-Fi / BLE やユーザーアプリとの共存を見据え、内部 SRAM 消�
 
 ### 2.6 M5Unified UI・4 モード操作・シリアル制御
 
-- **4 動作モード統合 & 動的マルチ話者切替**: ヘッダー左の 1 ボタン（またはシリアル `MODE 0..3`）で `NORMAL`（灰）→ `FAST`（琥珀）→ `ECO`（ティール）→ `FAST+ECO`（青）を即時循環切替。ヘッダー右の話者ボタンは `ChibiTTS::voices()` / `next_voice()` を参照し、2 話者モデル・4 話者モデル（`yamato` / `mio` / `sasayaki` / `oneesan`）のいずれでも収録全話者を動的に循環切替できる。
+- **4 動作モード統合 & 動的マルチ話者切替**: ヘッダー左の 1 ボタン（またはシリアル `MODE 0..3`）で `NORMAL`（灰）→ `FAST`（琥珀）→ `ECO`（ティール）→ `FAST+ECO`（青）を即時循環切替（起動時デフォルトは **`FAST+ECO`**）。ヘッダー右の話者ボタンは `ChibiTTS::voices()` / `next_voice()` を参照し、2 話者モデル・4 話者モデル（`yamato` / `mio` / `sasayaki` / `oneesan`）のいずれでも収録全話者を動的に循環切替できる。
 - **スピーカーデフォルト OFF**: 起動時は `SPK OFF`（サイレント計測モード）とし、ボタンまたは `SPK 1` で切替。画面には読み時間・合成時間・合計時間・RTF（実時間比）・空き内部 SRAM をリアルタイム表示。
 - **USB シリアルプロトコル**（`serial_proto.cpp`, `tools/serial_cmd.py`）: `PING`, `INFO`（`voices=` 一覧含む）, `BENCH`, `MODE`, `FAST`, `LOWMEM`, `PIE`, `THREADS`, `SPK`, `VOICE`, `READ`, `SAY`, `SPEAK` に対応し、Base64 波形転送により PC 側で全収録話者の Stage 3 一致検証を自動実行可能。
 
@@ -340,5 +340,5 @@ M5Stack CoreP4X（ESP32-P4）向けに専用 Q4_1 / int8 PIE 推論エンジン�
 用途に応じて 4 モード・3 量子化プロファイル（`--quant hybrid / q4 / q8`）・単一/マルチ話者パック（2 話者 10.49 MB / 4 話者 `yamato, mio, sasayaki, oneesan` 13.82 MB）を同一ファームウェアで即座に使い分けられる構成となっている。
 
 - **高音質優先**: `NORMAL` または `ECO`（PyTorch fp32 比 F0 2.41 cent・包絡 0.078 dB、合成 2.91〜2.97× 実時間、29.9 秒単文も 28.1 秒でリアルタイム）
-- **速度・長文・省メモリ優先（推奨デフォルト候補）**: `FAST+ECO`（合成 5.88〜5.94× 実時間、29.9 秒単文も 10.7 秒で生成、内部 SRAM 255 KiB 空き）
+- **速度・長文・省メモリ優先（起動時デフォルト）**: `FAST+ECO`（合成 5.88〜5.94× 実時間、29.9 秒単文も 10.7 秒で生成、内部 SRAM 255 KiB 空き）
 - **他機能（Wi-Fi / BLE 等）との 1 コア共存**: `FAST+ECO` + `THREADS 1`（合成 3.75× 実時間、内部 SRAM 275 KiB 空き）

@@ -273,7 +273,7 @@ extern "C" void app_main() {
         size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
         size_t staging = (largest_int >= 180 * 1024) ? (128 * 1024) : (64 * 1024);
         ESP_LOGI(TAG, "Internal SRAM largest=%u, staging=%u", (unsigned)largest_int, (unsigned)staging);
-        st.tts = std::make_unique<chibi::ChibiTTS>(std::move(model_buf), staging);
+        st.tts = std::make_unique<chibi::ChibiTTS>(std::move(model_buf), staging, st.low_mem);
         if (!st.tts->voices().empty() && !st.tts->has_voice(st.voice)) {
             st.voice = st.tts->voices()[0];
         }

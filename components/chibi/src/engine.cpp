@@ -199,7 +199,8 @@ bool ChibiTTS::has_tensor(const std::string &name) const {
     return tensors_.find(name) != tensors_.end();
 }
 
-ChibiTTS::ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes) : buf_(std::move(buffer)) {
+ChibiTTS::ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes, bool start_low_memory)
+    : buf_(std::move(buffer)) {
     if (!buf_.data || buf_.size < sizeof(InnerHeader))
         throw std::runtime_error("ModelBuffer が不正");
 
@@ -324,7 +325,7 @@ ChibiTTS::ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes) : buf_(std::
     words.load_memory(reinterpret_cast<const char *>(buf_.data + hdr->words_offset), hdr->words_size);
 
     default_staging_bytes_ = sram_staging_bytes;
-    low_memory_ = (sram_staging_bytes == 0);
+    low_memory_ = start_low_memory || (sram_staging_bytes == 0);
     if (!low_memory_) {
         staging_ = alloc_sram_staging(sram_staging_bytes, staging_bytes_);
     }

@@ -79,9 +79,9 @@ struct AppState {
     bool pie_ok = false;
     bool model_ok = false;
     bool spk_enabled = false;  // スピーカーはデフォルト OFF
-    RunMode mode = MODE_NORMAL;
-    bool fast_mode = false;
-    bool low_mem = false;
+    RunMode mode = MODE_FAST_ECO;
+    bool fast_mode = true;
+    bool low_mem = true;
     std::string error_msg;
     std::string voice = "yamato";
     std::string status = "起動中...";

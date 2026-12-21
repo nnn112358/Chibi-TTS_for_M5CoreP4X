@@ -105,7 +105,8 @@ ModelBuffer load_model_partition(const char *label = "model");
 class ChibiTTS {
 public:
     // buffer の所有権を受け取り、推論エンジンを初期化する
-    explicit ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes = 256 * 1024);
+    explicit ChibiTTS(ModelBuffer &&buffer, size_t sram_staging_bytes = 256 * 1024,
+                      bool start_low_memory = false);
     ~ChibiTTS();
 
     Layer1 read(const std::u32string &sentence, std::u32string *reading = nullptr,

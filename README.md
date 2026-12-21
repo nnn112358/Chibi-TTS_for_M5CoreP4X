@@ -109,7 +109,7 @@ cmake --build host/build -j
 ## 操作方法
 
 ### タッチ UI（480×480）
-- **ヘッダー左**: モード切替（`NORMAL` 灰 → `FAST` 琥珀 → `ECO` ティール → `FAST+ECO` 青）
+- **ヘッダー左**: モード切替（`NORMAL` 灰 → `FAST` 琥珀 → `ECO` ティール → `FAST+ECO` 青、起動時デフォルト **`FAST+ECO`**）
 - **ヘッダー中央**: スピーカー切替（`SPK OFF` / `SPK ON`、起動時デフォルト OFF）
 - **ヘッダー右**: 話者切替（`model.bin` 収録の全話者を動的循環: 例 `yamato` → `mio` → `sasayaki` → `oneesan`）
 - **中央カード**: ステータス、テキスト、合計時間・音声長・RTF、内訳（読み＋声＋波形）を表示
